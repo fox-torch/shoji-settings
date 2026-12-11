@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Windows-style 1-click GUI installer for .AppImage and .deb files."""
+import configparser
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APPS_DIR = Path.home() / "Applications"
+DESKTOP_DIR = Path.home() / ".local/share/applications"
+ICON_DIR = Path.home() / ".local/share/icons/shoji-apps"
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", name.lower()).strip("-")
+    return s or "app"
+
+
+def install_appimage(src_path: Path) -> tuple[bool, str, str | None]:
+    """Copy AppImage to ~/Applications, extract icon/desktop, register in launcher."""
+    try:
+        APPS_DIR.mkdir(parents=True, exist_ok=True)
+        DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
+        ICON_DIR.mkdir(parents=True, exist_ok=True)
+
+        dest = APPS_DIR / src_path.name
+        if src_path.resolve() != dest.resolve():
+            shutil.copy2(src_path, dest)
+        st = dest.stat()
+        dest.chmod(st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        stem = re.sub(r"\.appimage$", "", dest.name, flags=re.I)
+        app_name = re.sub(r"[-_]?v?\d+(\.\d+)*.*$", "", stem).replace("-", " ").replace("_", " ").strip() or stem
+        slug = slugify(app_name)
+        icon_dest_str = "application-x-executable"
+        wm_class = ""
+        categories = "Utility;Application;"
+
+        # Try extracting icon & .desktop metadata inside a temp directory
+        with tempfile.TemporaryDirectory(prefix="shoji-appimage-") as tmp:
+            try:
+                subprocess.run(
+                    [str(dest), "--appimage-extract"],
+                    cwd=tmp,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                    check=False,
+                )
+                root = Path(tmp) / "squashfs-root"
+                if root.is_dir():
+                    # Parse embedded .desktop if present
+                    desktop_files = sorted(root.glob("*.desktop"))
+                    if desktop_files:
+                        cp = configparser.ConfigParser(interpolation=None)
+                        cp.read(desktop_files[0], encoding="utf-8")
+                        if cp.has_section("Desktop Entry"):
+                            sec = cp["Desktop Entry"]
+                            if sec.get("Name"):
+                                app_name = sec["Name"].strip()
+                            if sec.get("StartupWMClass"):
+                                wm_class = sec["StartupWMClass"].strip()
+                            if sec.get("Categories"):
+                                categories = sec["Categories"].strip()
+
+                    # Find best icon (SVG or largest PNG)
+                    candidates = []
+                    for ext in ("*.svg", "*.png"):
+                        for p in root.glob(ext):
+                            if p.is_file():
+                                candidates.append(p)
+                        for p in (root / "usr/share/icons").rglob(ext) if (root / "usr/share/icons").is_dir() else []:
+                            if p.is_file():
+                                candidates.append(p)
+                    if candidates:
+                        # Prefer SVG or largest PNG
+                        best = max(
+                            candidates,
+                            key=lambda p: (1 if p.suffix.lower() == ".svg" else 0, p.stat().st_size),
+                        )
+                        icon_out = ICON_DIR / f"{slug}{best.suffix.lower()}"
+                        shutil.copy2(best, icon_out)
+                        icon_dest_str = str(icon_out)
+            except Exception:
+                pass
+
+        desktop_file = DESKTOP_DIR / f"appimage-{slug}.desktop"
+        lines = [
+            "[Desktop Entry]",
+            f"Name={app_name}",
+            f'Exec="{dest}" %U',
+            f"Icon={icon_dest_str}",
+            "Type=Application",
+            "Terminal=false",
+            f"Categories={categories}",
+            f"X-Shoji-AppImage={dest}",
+        ]
+        if wm_class:
+            lines.append(f"StartupWMClass={wm_class}")
+        desktop_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        subprocess.run(["update-desktop-database", str(DESKTOP_DIR)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, f"「{app_name}」をアプリ一覧に追加しました。\nSuper キーのランチャーからすぐ起動できます。", str(dest)
+    except Exception as exc:
+        return False, f"インストールに失敗しました: {exc}", None
+
+
+def install_deb(src_path: Path) -> tuple[bool, str, str | None]:
+    """Install a .deb package with dependencies via apt-get."""
+    try:
+        # Try passwordless sudo first, fall back to pkexec GUI prompt
+        cmd = ["sudo", "-n", "apt-get", "install", "-y", str(src_path.resolve())]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 and "password is required" in (res.stderr or "").lower():
+            cmd = ["pkexec", "apt-get", "install", "-y", str(src_path.resolve())]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            subprocess.run(["update-desktop-database", str(DESKTOP_DIR)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, f"「{src_path.name}」をインストールしました。\nSuper キーのランチャーから起動できます。", None
+        err = (res.stderr or res.stdout or "Unknown error").strip().splitlines()
+        return False, "インストールに失敗しました:\n" + "\n".join(err[-6:]), None
+    except Exception as exc:
+        return False, f"インストールに失敗しました: {exc}", None
+
+
+def read_deb_info(src_path: Path) -> dict[str, str]:
+    info = {"Package": src_path.stem, "Version": "", "Description": ""}
+    try:
+        res = subprocess.run(
+            ["dpkg-deb", "-f", str(src_path), "Package", "Version", "Description"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        for line in res.stdout.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip() in info and not info[k.strip()]:
+                    info[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return info
+
+
+class InstallerApp(Adw.Application):
+    def __init__(self, target: Path | None):
+        super().__init__(application_id="dev.shoji.AppInstaller", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.target = target
+        self.launched_exec: str | None = None
+
+    def do_activate(self):
+        if self.target is None or not self.target.exists():
+            win = Adw.ApplicationWindow(application=self, title="アプリインストーラー", default_width=460, default_height=220)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
+            box.append(Gtk.Label(label="インストールする .AppImage または .deb ファイルを選択してください。"))
+            btn = Gtk.Button(label="ファイルを選択...", css_classes=["suggested-action", "pill"])
+            btn.connect("clicked", lambda *_: self._pick_file(win))
+            box.append(btn)
+            win.set_content(box)
+            win.present()
+            return
+        self._show_installer(self.target)
+
+    def _pick_file(self, parent):
+        dialog = Gtk.FileDialog(title="アプリファイルを選択")
+        def on_done(d, res):
+            try:
+                f = d.open_finish(res)
+                if f and f.get_path():
+                    parent.close()
+                    self._show_installer(Path(f.get_path()))
+            except Exception:
+                pass
+        dialog.open(parent, None, on_done)
+
+    def _show_installer(self, path: Path):
+        is_deb = path.suffix.lower() == ".deb"
+        is_appimage = path.suffix.lower() == ".appimage"
+        win = Adw.ApplicationWindow(
+            application=self,
+            title="アプリのインストール",
+            default_width=480,
+            default_height=280,
+        )
+        tb = Adw.ToolbarView()
+        tb.add_top_bar(Adw.HeaderBar())
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_top=18, margin_bottom=22, margin_start=24, margin_end=24)
+
+        if is_deb:
+            info = read_deb_info(path)
+            title_text = info["Package"]
+            sub_text = f"Debian パッケージ ({info['Version']}) · {path.stat().st_size / (1024*1024):.1f} MB"
+            desc_text = info["Description"] or "依存関係を自動解決してシステムにインストールします。"
+        else:
+            title_text = re.sub(r"\.appimage$", "", path.name, flags=re.I)
+            sub_text = f"AppImage · {path.stat().st_size / (1024*1024):.1f} MB"
+            desc_text = "~/Applications へ保存し、アイコンとランチャー項目を自動登録します。"
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        icon = Gtk.Image.new_from_icon_name("system-software-install-symbolic")
+        icon.set_pixel_size(48)
+        head.append(icon)
+
+        meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        t_lbl = Gtk.Label(label=title_text, xalign=0, css_classes=["title-2"])
+        s_lbl = Gtk.Label(label=sub_text, xalign=0, css_classes=["dim-label"])
+        meta.append(t_lbl)
+        meta.append(s_lbl)
+        head.append(meta)
+        root.append(head)
+
+        status_lbl = Gtk.Label(label=desc_text, xalign=0, wrap=True)
+        root.append(status_lbl)
+
+        spinner = Gtk.Spinner()
+        spinner.set_visible(False)
+        root.append(spinner)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, halign=Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="閉じる")
+        cancel_btn.connect("clicked", lambda *_: win.close())
+        install_btn = Gtk.Button(
+            label="インストール" if is_deb else "アプリに追加して使えるようにする",
+            css_classes=["suggested-action", "pill"],
+        )
+        launch_btn = Gtk.Button(label="今すぐ開く", css_classes=["suggested-action", "pill"])
+        launch_btn.set_visible(False)
+
+        def on_launch(*_):
+            if self.launched_exec:
+                subprocess.Popen([self.launched_exec], start_new_session=True)
+            win.close()
+
+        launch_btn.connect("clicked", on_launch)
+
+        def on_install(*_):
+            install_btn.set_sensitive(False)
+            spinner.set_visible(True)
+            spinner.start()
+            status_lbl.set_label("インストール中...")
+
+            def worker():
+                if is_deb:
+                    ok, msg, exec_path = install_deb(path)
+                elif is_appimage:
+                    ok, msg, exec_path = install_appimage(path)
+                else:
+                    ok, msg, exec_path = False, "未対応のファイル形式です（.AppImage / .deb に対応）。", None
+
+                def done():
+                    spinner.stop()
+                    spinner.set_visible(False)
+                    status_lbl.set_label(msg)
+                    if ok:
+                        install_btn.set_visible(False)
+                        if exec_path:
+                            self.launched_exec = exec_path
+                            launch_btn.set_visible(True)
+                    else:
+                        install_btn.set_sensitive(True)
+                    return False
+
+                GLib.idle_add(done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        install_btn.connect("clicked", on_install)
+        btn_row.append(cancel_btn)
+        btn_row.append(install_btn)
+        btn_row.append(launch_btn)
+        root.append(btn_row)
+
+        tb.set_content(root)
+        win.set_content(tb)
+        win.present()
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--cli":
+        p = Path(sys.argv[2]).expanduser()
+        ok, msg, _ = install_deb(p) if p.suffix.lower() == ".deb" else install_appimage(p)
+        print(msg)
+        sys.exit(0 if ok else 1)
+
+    target = Path(sys.argv[1]).expanduser() if len(sys.argv) >= 2 else None
+    app = InstallerApp(target)
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

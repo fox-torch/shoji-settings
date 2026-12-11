@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=App Installer
+Name[ja]=アプリインストーラー
+Comment=Install .AppImage and .deb packages easily
+Comment[ja]=.AppImage や .deb をワンクリックでインストール
+Icon=system-software-install
+Exec=shoji-app-install %f
+Terminal=false
+Type=Application
+Categories=System;Utility;
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;application/vnd.debian.binary-package;
+StartupWMClass=dev.shoji.AppInstaller

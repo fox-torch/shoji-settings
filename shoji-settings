@@ -1,0 +1,2573 @@
+#!/usr/bin/env python3
+"""Modern Windows 11-style native GTK4/libadwaita System Settings for ShojiWM."""
+import configparser
+import glob
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+OVERRIDES_PATH = Path.home() / ".config/shojiwm/display-overrides.json"
+LIQUID_GLASS_JSON_PATH = Path.home() / ".config/shojiwm/liquid-glass.json"
+LIQUID_GLASS_TS_PATH = Path.home() / ".config/shojiwm/src/liquid-glass-config.ts"
+LAUNCHER_GLASS_JSON_PATH = Path.home() / ".config/shojiwm/launcher-glass.json"
+LAUNCHER_GLASS_TS_PATH = Path.home() / ".config/shojiwm/src/launcher-glass-config.ts"
+BAR_SETTINGS_PATH = Path.home() / ".local/state/shoji-bar-4/settings.json"
+LAUNCHER_ITEMS_PATH = Path.home() / ".config/shoji-bar-4/launcher-items.json"
+
+LIQUID_GLASS_DEFAULTS = {
+    "windowOpacity": 0.24,
+    "thickness": 0.62,
+    "bezelDepth": 0.12,
+    "cornerRadiusPx": 22.0,
+    "chromaticShift": 0.85,
+    "zoom": 1.05,
+}
+
+LAUNCHER_GLASS_DEFAULTS = {
+    "thickness": 0.95,
+    "bezelDepth": 0.14,
+    "cornerRadiusPx": 22.0,
+    "chromaticShift": 1.10,
+    "zoom": 1.03,
+    "rimStrength": 0.65,
+    "tintColor": "#14161c",
+    "tintOpacity": 0.42,
+    "blurRadius": 2,
+}
+
+LAUNCHER_TINT_PRESETS = [
+    ("#14161c", "スモークダーク (#14161c)"),
+    ("#0b0c0f", "オブシディアン (#0b0c0f)"),
+    ("#141c2b", "スレートブルー (#141c2b)"),
+    ("#221812", "ウォームダーク (#221812)"),
+    ("#3b1f0d", "アンバーオレンジ (#3b1f0d)"),
+    ("#dfe6f2", "フロストホワイト (#dfe6f2)"),
+    ("custom", "カスタムカラー"),
+]
+
+ACCENT_PRESETS = [
+    ("#f97316", "オレンジ (#f97316)"),
+    ("#6750a4", "ライラック (#6750a4)"),
+    ("#0061a4", "オーシャン (#0061a4)"),
+    ("#006a6a", "ラグーン (#006a6a)"),
+    ("#3a6a1f", "フォレスト (#3a6a1f)"),
+    ("#7c5800", "アンバー (#7c5800)"),
+    ("#b0255c", "ローズ (#b0255c)"),
+    ("#5d5f73", "スレート (#5d5f73)"),
+    ("wallpaper", "壁紙から自動抽出"),
+]
+
+PALETTE_PRESETS = [
+    ("neutral", "Neutral（ニュートラル）"),
+    ("tonal-spot", "Tonal（標準）"),
+    ("vibrant", "Vibrant（鮮やか）"),
+    ("expressive", "Expressive（表現豊か）"),
+    ("fidelity", "Fidelity（原色重視）"),
+    ("monochrome", "Mono（モノクロ）"),
+]
+
+BAR_STYLE_PRESETS = [
+    ("unified", "一体型グラス（Unified）"),
+    ("islands", "丸カプセル（Islands）"),
+]
+
+BAR_POS_PRESETS = [
+    ("bottom", "下（Bottom）"),
+    ("top", "上（Top）"),
+    ("left", "左（Left）"),
+    ("right", "右（Right）"),
+]
+
+
+def _reload_shojiwm_socket() -> bool:
+    sock_candidates = [
+        f"/run/user/{os.getuid()}/shojiwm.{os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}.sock",
+        f"/run/user/{os.getuid()}/shojiwm.wayland-1.sock",
+    ]
+    for sp in sock_candidates:
+        if os.path.exists(sp):
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1.5)
+                s.connect(sp)
+                s.sendall(b"reload\n")
+                resp = s.recv(1024).decode(errors="replace").strip()
+                s.close()
+                return resp.startswith("ok")
+            except Exception:
+                pass
+    return False
+
+
+def _parse_hex_rgb(hex_str: str) -> tuple[str, float, float, float]:
+    s = str(hex_str or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            r = int(s[0:2], 16) / 255.0
+            g = int(s[2:4], 16) / 255.0
+            b = int(s[4:6], 16) / 255.0
+            return f"#{s.lower()}", round(r, 4), round(g, 4), round(b, 4)
+        except Exception:
+            pass
+    return "#14161c", 0.0784, 0.0863, 0.1098
+
+
+def load_launcher_glass_config() -> dict:
+    cfg = dict(LAUNCHER_GLASS_DEFAULTS)
+    if LAUNCHER_GLASS_JSON_PATH.exists():
+        try:
+            data = json.loads(LAUNCHER_GLASS_JSON_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in LAUNCHER_GLASS_DEFAULTS.items():
+                    if k in data:
+                        if isinstance(v, str):
+                            cfg[k] = _parse_hex_rgb(str(data[k]))[0]
+                        else:
+                            cfg[k] = float(data[k])
+        except Exception:
+            pass
+    return cfg
+
+
+def save_launcher_glass_config(cfg: dict) -> bool:
+    clean = {}
+    for k, v in LAUNCHER_GLASS_DEFAULTS.items():
+        if isinstance(v, str):
+            clean[k] = _parse_hex_rgb(str(cfg.get(k, v)))[0]
+        elif isinstance(v, int):
+            clean[k] = int(round(float(cfg.get(k, v))))
+        else:
+            clean[k] = round(float(cfg.get(k, v)), 4)
+    tint_hex, tr, tg, tb = _parse_hex_rgb(clean["tintColor"])
+    clean["tintColor"] = tint_hex
+    LAUNCHER_GLASS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCHER_GLASS_JSON_PATH.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+    ts_body = (
+        "// Auto-generated by shoji-settings from ~/.config/shojiwm/launcher-glass.json\n"
+        "export interface LauncherGlassConfig {\n"
+        "  thickness: number;\n"
+        "  bezelDepth: number;\n"
+        "  cornerRadiusPx: number;\n"
+        "  chromaticShift: number;\n"
+        "  zoom: number;\n"
+        "  rimStrength: number;\n"
+        "  tintColor: string;\n"
+        "  tintR: number;\n"
+        "  tintG: number;\n"
+        "  tintB: number;\n"
+        "  tintOpacity: number;\n"
+        "  blurRadius: number;\n"
+        "}\n\n"
+        "export const LAUNCHER_GLASS_CONFIG: LauncherGlassConfig = {\n"
+        f"  thickness: {clean['thickness']},\n"
+        f"  bezelDepth: {clean['bezelDepth']},\n"
+        f"  cornerRadiusPx: {clean['cornerRadiusPx']},\n"
+        f"  chromaticShift: {clean['chromaticShift']},\n"
+        f"  zoom: {clean['zoom']},\n"
+        f"  rimStrength: {clean['rimStrength']},\n"
+        f"  tintColor: \"{tint_hex}\",\n"
+        f"  tintR: {tr},\n"
+        f"  tintG: {tg},\n"
+        f"  tintB: {tb},\n"
+        f"  tintOpacity: {clean['tintOpacity']},\n"
+        f"  blurRadius: {clean['blurRadius']},\n"
+        "};\n"
+    )
+    LAUNCHER_GLASS_TS_PATH.write_text(ts_body, encoding="utf-8")
+    return _reload_shojiwm_socket()
+
+
+def load_liquid_glass_config() -> dict:
+    cfg = dict(LIQUID_GLASS_DEFAULTS)
+    if LIQUID_GLASS_JSON_PATH.exists():
+        try:
+            data = json.loads(LIQUID_GLASS_JSON_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in LIQUID_GLASS_DEFAULTS.items():
+                    if k in data:
+                        cfg[k] = float(data[k])
+        except Exception:
+            pass
+    return cfg
+
+
+def save_liquid_glass_config(cfg: dict) -> bool:
+    clean = {k: round(float(cfg.get(k, v)), 4) for k, v in LIQUID_GLASS_DEFAULTS.items()}
+    LIQUID_GLASS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LIQUID_GLASS_JSON_PATH.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+    ts_body = (
+        "// Auto-generated by shoji-settings from ~/.config/shojiwm/liquid-glass.json\n"
+        "export interface LiquidGlassConfig {\n"
+        "  windowOpacity: number;\n"
+        "  thickness: number;\n"
+        "  bezelDepth: number;\n"
+        "  cornerRadiusPx: number;\n"
+        "  chromaticShift: number;\n"
+        "  zoom: number;\n"
+        "}\n\n"
+        "export const LIQUID_GLASS_CONFIG: LiquidGlassConfig = {\n"
+        f"  windowOpacity: {clean['windowOpacity']},\n"
+        f"  thickness: {clean['thickness']},\n"
+        f"  bezelDepth: {clean['bezelDepth']},\n"
+        f"  cornerRadiusPx: {clean['cornerRadiusPx']},\n"
+        f"  chromaticShift: {clean['chromaticShift']},\n"
+        f"  zoom: {clean['zoom']},\n"
+        "};\n"
+    )
+    LIQUID_GLASS_TS_PATH.write_text(ts_body, encoding="utf-8")
+    sock_candidates = [
+        f"/run/user/{os.getuid()}/shojiwm.{os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}.sock",
+        f"/run/user/{os.getuid()}/shojiwm.wayland-1.sock",
+    ]
+    for sp in sock_candidates:
+        if os.path.exists(sp):
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1.5)
+                s.connect(sp)
+                s.sendall(b"reload\n")
+                resp = s.recv(1024).decode(errors="replace").strip()
+                s.close()
+                return resp.startswith("ok")
+            except Exception:
+                pass
+    return False
+AUTOSTART_DIR = Path.home() / ".config/autostart"
+DOWNLOADS_DIR = Path.home() / "Downloads"
+APPS_DIR = Path.home() / "Applications"
+USER_DESKTOP_DIR = Path.home() / ".local/share/applications"
+
+SCALES = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5]
+TRANSFORMS = [
+    ("normal", "横（通常）"),
+    ("rotate-90", "縦（90°）"),
+    ("rotate-180", "横（180° 反転）"),
+    ("rotate-270", "縦（270°）"),
+]
+
+APP_CSS = """
+.settings-sidebar-row {
+    padding: 6px 8px;
+}
+.cat-badge {
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 8px;
+    padding: 0;
+    color: white;
+}
+.cat-home { background-color: #3584e4; }
+.cat-display { background-color: #1c71d8; }
+.cat-sound { background-color: #e01b24; }
+.cat-network { background-color: #2ec27e; }
+.cat-bluetooth { background-color: #1a5fb4; }
+.cat-power { background-color: #26a269; }
+.cat-personal { background-color: #9141ac; }
+.cat-apps { background-color: #e66100; }
+.cat-input { background-color: #0f7b6c; }
+.cat-storage { background-color: #c64600; }
+.cat-system { background-color: #5e5c64; }
+
+.hero-card {
+    background: alpha(@accent_bg_color, 0.12);
+    border: 1px solid alpha(@accent_bg_color, 0.25);
+    border-radius: 16px;
+    padding: 18px 20px;
+}
+.stat-pill {
+    background: alpha(@window_fg_color, 0.07);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.quick-tile {
+    border-radius: 14px;
+    padding: 14px 16px;
+    background: alpha(@card_bg_color, 0.95);
+    border: 1px solid alpha(@window_fg_color, 0.08);
+}
+.quick-tile:hover {
+    background: alpha(@accent_bg_color, 0.14);
+    border-color: alpha(@accent_bg_color, 0.35);
+}
+.wide-slider {
+    min-width: 230px;
+}
+.pct-label {
+    min-width: 44px;
+    font-weight: 600;
+}
+.storage-bar trough {
+    min-height: 12px;
+    border-radius: 6px;
+}
+.storage-bar progress {
+    min-height: 12px;
+    border-radius: 6px;
+}
+"""
+
+
+def shoji_ipc(method: str, params: dict | None = None) -> dict:
+    socks = sorted(glob.glob(f"/run/user/{os.getuid()}/shojiwm-wayland-*.sock"))
+    if not socks:
+        raise RuntimeError("ShojiWM IPC socket not found")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(socks[0])
+    payload = {"id": 1, "method": method}
+    if params is not None:
+        payload["params"] = params
+    s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    chunks = []
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    s.close()
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return json.loads(raw) if raw else {}
+
+
+def load_saved_overrides() -> dict:
+    if OVERRIDES_PATH.exists():
+        try:
+            data = json.loads(OVERRIDES_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_overrides(overrides: dict) -> None:
+    OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OVERRIDES_PATH.write_text(json.dumps(overrides, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def apply_saved_cli() -> None:
+    ov = load_saved_overrides()
+    tablet = ov.pop("_tablet", None)
+    if isinstance(tablet, dict):
+        try:
+            payload = {"immediate": True}
+            if tablet.get("side") in ("left", "right", "top"):
+                payload["side"] = tablet["side"]
+            if isinstance(tablet.get("scale"), (int, float)):
+                payload["scale"] = float(tablet["scale"])
+            shoji_ipc("outputs.setHdmiMode", payload)
+        except Exception as exc:
+            print(f"shoji-settings: failed to restore tablet layout: {exc}", file=sys.stderr)
+    if ov:
+        try:
+            shoji_ipc("outputs.set", {"overrides": ov})
+        except Exception as exc:
+            print(f"shoji-settings: failed to restore display overrides: {exc}", file=sys.stderr)
+
+
+def run_cmd(cmd: list[str], timeout: float = 8.0) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def read_sys(path: str, default: str = "") -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except Exception:
+        return default
+
+
+def parse_wpctl_nodes() -> tuple[list[dict], list[dict]]:
+    """Return (sinks, sources) parsed from `wpctl status`."""
+    out = run_cmd(["wpctl", "status"])
+    sinks: list[dict] = []
+    sources: list[dict] = []
+    section = None
+    for line in out.splitlines():
+        if "Sinks:" in line:
+            section = "sinks"
+            continue
+        if "Sources:" in line:
+            section = "sources"
+            continue
+        if "Sink endpoints:" in line or "Source endpoints:" in line or "Streams:" in line or "Video" in line:
+            section = None
+            continue
+        if section in ("sinks", "sources"):
+            m = re.search(r"(\*)?\s*(\d+)\.\s+(.+?)\s+\[vol:\s*([0-9.]+)(?:\s+(MUTED))?\]", line)
+            if m:
+                entry = {
+                    "default": bool(m.group(1)),
+                    "id": m.group(2),
+                    "name": m.group(3).strip(),
+                    "vol": float(m.group(4)),
+                    "muted": bool(m.group(5)),
+                }
+                if section == "sinks":
+                    sinks.append(entry)
+                else:
+                    sources.append(entry)
+    return sinks, sources
+
+
+def load_bar_settings() -> dict:
+    if BAR_SETTINGS_PATH.exists():
+        try:
+            return json.loads(BAR_SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_bar_settings(data: dict, restart_bar: bool = True) -> None:
+    BAR_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    BAR_SETTINGS_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if restart_bar:
+        subprocess.Popen(["pkill", "-x", "shoji-bar-4"])
+
+
+class MonitorCanvas(Gtk.DrawingArea):
+    """Interactive Windows 11-style drag-and-drop monitor arrangement canvas."""
+
+    def __init__(self, on_select, on_move):
+        super().__init__()
+        self.set_content_height(210)
+        self.set_hexpand(True)
+        self.monitors: list[dict] = []
+        self.selected: str | None = None
+        self.on_select = on_select
+        self.on_move = on_move
+        self._rects: dict[str, tuple[float, float, float, float]] = {}
+        self._scale_px = 0.05
+        self._drag_name: str | None = None
+        self._drag_start_pos = (0, 0)
+
+        self.set_draw_func(self._draw)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_pressed)
+        self.add_controller(click)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+    def set_monitors(self, monitors: list[dict], selected: str | None):
+        self.monitors = monitors
+        self.selected = selected
+        self.queue_draw()
+
+    def _logical_size(self, m: dict) -> tuple[float, float]:
+        res = m.get("resolution") or {"width": 1920, "height": 1080}
+        sc = float(m.get("scale") or 1.0)
+        w = res.get("width", 1920) / sc
+        h = res.get("height", 1080) / sc
+        if m.get("transform") in ("rotate-90", "rotate-270"):
+            w, h = h, w
+        return max(w, 640.0), max(h, 480.0)
+
+    def _draw(self, _area, cr, width, height):
+        # Soft canvas background with subtle dot grid
+        cr.set_source_rgba(0.14, 0.15, 0.18, 0.60)
+        self._rounded_rect(cr, 0, 0, width, height, 14)
+        cr.fill()
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.06)
+        for gx in range(20, int(width), 24):
+            for gy in range(20, int(height), 24):
+                cr.arc(gx, gy, 1.1, 0, 2 * math.pi)
+                cr.fill()
+
+        if not self.monitors:
+            cr.set_source_rgba(0.85, 0.85, 0.88, 0.85)
+            cr.select_font_face("Sans", 0, 0)
+            cr.set_font_size(14)
+            cr.move_to(24, height / 2)
+            cr.show_text("ディスプレイ情報を取得できませんでした")
+            return
+
+        boxes = []
+        for m in self.monitors:
+            pos = m.get("position") or {"x": 0, "y": 0}
+            lw, lh = self._logical_size(m)
+            boxes.append((m, float(pos.get("x", 0)), float(pos.get("y", 0)), lw, lh))
+
+        min_x = min(b[1] for b in boxes)
+        min_y = min(b[2] for b in boxes)
+        max_x = max(b[1] + b[3] for b in boxes)
+        max_y = max(b[2] + b[4] for b in boxes)
+        span_x = max(max_x - min_x, 1280.0)
+        span_y = max(max_y - min_y, 820.0)
+
+        pad = 28.0
+        scale = min((width - pad * 2) / span_x, (height - pad * 2) / span_y)
+        self._scale_px = max(scale, 0.01)
+        draw_w = span_x * self._scale_px
+        draw_h = span_y * self._scale_px
+        ox = (width - draw_w) / 2.0 - min_x * self._scale_px
+        oy = (height - draw_h) / 2.0 - min_y * self._scale_px
+        self._rects.clear()
+
+        for idx, (m, x, y, lw, lh) in enumerate(boxes, 1):
+            rx = ox + x * self._scale_px
+            ry = oy + y * self._scale_px
+            rw = lw * self._scale_px
+            rh = lh * self._scale_px
+            self._rects[m["name"]] = (rx, ry, rw, rh)
+
+            is_sel = m["name"] == self.selected
+            enabled = m.get("enabled", True)
+
+            if is_sel:
+                cr.set_source_rgba(0.21, 0.52, 0.89, 0.92 if enabled else 0.45)
+            else:
+                cr.set_source_rgba(0.26, 0.28, 0.33, 0.88 if enabled else 0.38)
+            self._rounded_rect(cr, rx + 3, ry + 3, max(rw - 6, 30), max(rh - 6, 30), 11)
+            cr.fill()
+
+            cr.set_line_width(2.4 if is_sel else 1.2)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 if is_sel else 0.30)
+            self._rounded_rect(cr, rx + 3, ry + 3, max(rw - 6, 30), max(rh - 6, 30), 11)
+            cr.stroke()
+
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 if enabled else 0.65)
+            cr.select_font_face("Sans", 0, 1)
+            cr.set_font_size(15)
+            label = f"{idx}  {m['name']}"
+            ext = cr.text_extents(label)
+            cr.move_to(rx + (rw - ext.width) / 2, ry + rh / 2 - 4)
+            cr.show_text(label)
+
+            cr.select_font_face("Sans", 0, 0)
+            cr.set_font_size(11)
+            res = m.get("resolution")
+            sub = (
+                f"{res['width']}×{res['height']} · {int(round(m.get('scale', 1.0)*100))}%"
+                if res and enabled
+                else "無効"
+            )
+            ext2 = cr.text_extents(sub)
+            cr.move_to(rx + (rw - ext2.width) / 2, ry + rh / 2 + 14)
+            cr.show_text(sub)
+
+    @staticmethod
+    def _rounded_rect(cr, x, y, w, h, r):
+        r = min(r, w / 2, h / 2)
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def _hit(self, x, y) -> str | None:
+        for name, (rx, ry, rw, rh) in reversed(list(self._rects.items())):
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return name
+        return None
+
+    def _on_pressed(self, _gesture, _n, x, y):
+        name = self._hit(x, y)
+        if name:
+            self.selected = name
+            self.queue_draw()
+            self.on_select(name)
+
+    def _on_drag_begin(self, _gesture, x, y):
+        name = self._hit(x, y)
+        self._drag_name = name
+        if name:
+            self.selected = name
+            self.on_select(name)
+            for m in self.monitors:
+                if m["name"] == name:
+                    pos = m.get("position") or {"x": 0, "y": 0}
+                    self._drag_start_pos = (int(pos.get("x", 0)), int(pos.get("y", 0)))
+                    break
+
+    def _on_drag_update(self, _gesture, dx, dy):
+        if not self._drag_name or len(self.monitors) <= 1:
+            return
+        nx = int(round((self._drag_start_pos[0] + dx / self._scale_px) / 10.0) * 10)
+        ny = int(round((self._drag_start_pos[1] + dy / self._scale_px) / 10.0) * 10)
+        for m in self.monitors:
+            if m["name"] == self._drag_name:
+                m["position"] = {"x": nx, "y": ny}
+                break
+        self.queue_draw()
+        self.on_move(self._drag_name, nx, ny)
+
+    def _on_drag_end(self, _gesture, _dx, _dy):
+        self._drag_name = None
+
+
+class SettingsWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(
+            application=app,
+            title="設定",
+            default_width=1080,
+            default_height=740,
+        )
+        self.toast_overlay = Adw.ToastOverlay()
+        self.split = Adw.NavigationSplitView(min_sidebar_width=255, max_sidebar_width=290)
+        self.toast_overlay.set_child(self.split)
+        self.set_content(self.toast_overlay)
+
+        self.monitors: list[dict] = []
+        self.selected_monitor: str | None = None
+        self._syncing_display_ui = False
+        self._res_modes_for_selected: list[dict | str] = ["best"]
+        self._bg_gen: dict[str, int] = {}
+        self._timers: dict[str, int] = {}
+        self._disp_poll_id: int | None = None
+        self._last_disp_sig: str = ""
+        self.connect("close-request", lambda *_: self._stop_disp_poll())
+
+        # Sidebar
+        side_tb = Adw.ToolbarView()
+        side_hb = Adw.HeaderBar()
+        side_hb.set_title_widget(Adw.WindowTitle(title="設定", subtitle=""))
+        side_tb.add_top_bar(side_hb)
+
+        side_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=6, margin_bottom=10)
+
+        # Profile compact bar
+        prof = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_start=14, margin_end=14, margin_bottom=4)
+        av = Gtk.Image.new_from_icon_name("avatar-default-symbolic")
+        av.set_pixel_size(34)
+        prof.append(av)
+        pmeta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        pmeta.append(Gtk.Label(label=os.environ.get("USER", "user"), xalign=0, css_classes=["heading"]))
+        pmeta.append(Gtk.Label(label="ThinkPad P14s Gen 5", xalign=0, css_classes=["caption", "dim-label"]))
+        prof.append(pmeta)
+        side_box.append(prof)
+
+        # Sidebar search
+        self.nav_search = Gtk.SearchEntry(placeholder_text="設定を検索...", margin_start=12, margin_end=12)
+        self.nav_search.connect("search-changed", self._filter_sidebar)
+        side_box.append(self.nav_search)
+
+        self.sidebar_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, css_classes=["navigation-sidebar"])
+        self.pages_meta = [
+            ("home", "ホーム", "概要とクイック操作", "go-home-symbolic", "cat-home", "home ホーム 概要 クイック"),
+            ("display", "ディスプレイ", "配置・解像度・スケール・明るさ", "video-display-symbolic", "cat-display", "display ディスプレイ モニター 解像度 拡大 スケール 回転 明るさ 輝度"),
+            ("sound", "サウンド", "出力・入力デバイスと音量", "audio-volume-high-symbolic", "cat-sound", "sound サウンド 音量 スピーカー マイク オーディオ ミュート"),
+            ("network", "ネットワーク", "Wi-Fi・有線・Tailscale", "network-wireless-symbolic", "cat-network", "network ネットワーク wifi wi-fi lan ip tailscale"),
+            ("bluetooth", "Bluetooth", "ペアリング済みデバイス管理", "bluetooth-active-symbolic", "cat-bluetooth", "bluetooth デバイス イヤホン マウス キーボード"),
+            ("power", "電源とバッテリー", "充電保護・バッテリー状態・スリープ", "battery-good-symbolic", "cat-power", "power 電源 バッテリー 充電 tlp スリープ 省電力"),
+            ("personal", "個人用設定・タスクバー", "テーマ・タスクバー・ランチャー項目", "preferences-desktop-theme-symbolic", "cat-personal", "personal テーマ ダーク ライト タスクバー 時計 ランチャー"),
+            ("apps", "アプリ管理・追加", "ダウンロード導入・Flathub・既定アプリ", "system-software-install-symbolic", "cat-apps", "apps アプリ インストール appimage deb flatpak ピン留め 削除 既定"),
+            ("input", "キーボード・タッチパッド", "入力デバイス・日本語入力", "input-keyboard-symbolic", "cat-input", "input キーボード タッチパッド マウス fcitx mozc 日本語入力"),
+            ("storage", "ストレージ", "空き容量とワンクリック掃除", "drive-harddisk-symbolic", "cat-storage", "storage ストレージ 容量 ディスク 掃除 キャッシュ ゴミ箱"),
+            ("system", "スタートアップ・システム", "自動起動アプリとデバイス仕様", "computer-symbolic", "cat-system", "system スタートアップ 自動起動 autostart バージョン カーネル 仕様"),
+        ]
+        self._nav_rows: list[tuple[str, str, Gtk.ListBoxRow]] = []
+        for pid, label, _sub, icon, badge_cls, keywords in self.pages_meta:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11, valign=Gtk.Align.CENTER, css_classes=["settings-sidebar-row"])
+            badge = Gtk.CenterBox(
+                halign=Gtk.Align.START,
+                valign=Gtk.Align.CENTER,
+                hexpand=False,
+                vexpand=False,
+                css_classes=["cat-badge", badge_cls],
+            )
+            badge.set_size_request(28, 28)
+            img = Gtk.Image.new_from_icon_name(icon)
+            img.set_pixel_size(15)
+            img.set_halign(Gtk.Align.CENTER)
+            img.set_valign(Gtk.Align.CENTER)
+            badge.set_center_widget(img)
+            box.append(badge)
+            lbl = Gtk.Label(label=label, xalign=0, valign=Gtk.Align.CENTER, hexpand=True)
+            box.append(lbl)
+            row.set_child(box)
+            self.sidebar_list.append(row)
+            self._nav_rows.append((pid, keywords.lower(), row))
+
+        side_scroll = Gtk.ScrolledWindow(vexpand=True, child=self.sidebar_list)
+        side_box.append(side_scroll)
+        side_tb.set_content(side_box)
+        self.split.set_sidebar(Adw.NavigationPage(title="設定", child=side_tb))
+
+        # Main Content
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=160)
+        self.content_tb = Adw.ToolbarView()
+        self.content_hb = Adw.HeaderBar()
+        self.content_title = Adw.WindowTitle(title="ホーム", subtitle="概要とクイック操作")
+        self.content_hb.set_title_widget(self.content_title)
+        self.content_tb.add_top_bar(self.content_hb)
+        self.content_tb.set_content(self.stack)
+        self.split.set_content(Adw.NavigationPage(title="詳細", child=self.content_tb))
+
+        self.stack.add_named(self._build_home_page(), "home")
+        self.stack.add_named(self._build_display_page(), "display")
+        self.stack.add_named(self._build_sound_page(), "sound")
+        self.stack.add_named(self._build_network_page(), "network")
+        self.stack.add_named(self._build_bluetooth_page(), "bluetooth")
+        self.stack.add_named(self._build_power_page(), "power")
+        self.stack.add_named(self._build_personal_page(), "personal")
+        self.stack.add_named(self._build_apps_page(), "apps")
+        self.stack.add_named(self._build_input_page(), "input")
+        self.stack.add_named(self._build_storage_page(), "storage")
+        self.stack.add_named(self._build_system_page(), "system")
+
+        self.sidebar_list.connect("row-selected", self._on_nav_selected)
+        self.sidebar_list.select_row(self._nav_rows[0][2])
+
+    def toast(self, msg: str):
+        self.toast_overlay.add_toast(Adw.Toast(title=msg, timeout=3))
+
+    def _bg(self, key: str, work_fn, apply_fn):
+        gen = self._bg_gen.get(key, 0) + 1
+        self._bg_gen[key] = gen
+
+        def worker():
+            try:
+                res = work_fn()
+            except Exception as exc:
+                res = exc
+
+            def on_main():
+                if self._bg_gen.get(key) != gen:
+                    return False
+                apply_fn(res)
+                return False
+
+            GLib.idle_add(on_main)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _debounce(self, key: str, ms: int, fn):
+        old = self._timers.pop(key, None)
+        if old is not None:
+            GLib.source_remove(old)
+
+        def fire():
+            self._timers.pop(key, None)
+            fn()
+            return False
+
+        self._timers[key] = GLib.timeout_add(ms, fire)
+
+    def _filter_sidebar(self, entry):
+        q = entry.get_text().strip().lower()
+        for _pid, kw, row in self._nav_rows:
+            row.set_visible(not q or q in kw)
+
+    def jump_to(self, page_id: str):
+        for pid, _kw, row in self._nav_rows:
+            if pid == page_id:
+                self.sidebar_list.select_row(row)
+                break
+
+    def _on_nav_selected(self, _lb, row):
+        if row is None:
+            return
+        idx = row.get_index()
+        if idx < 0 or idx >= len(self.pages_meta):
+            return
+        pid, title, sub, *_ = self.pages_meta[idx]
+        self.content_title.set_title(title)
+        self.content_title.set_subtitle(sub)
+        self.stack.set_visible_child_name(pid)
+        if pid == "display":
+            self._start_disp_poll()
+        else:
+            self._stop_disp_poll()
+        refreshers = {
+            "home": self._refresh_home,
+            "display": self._refresh_displays,
+            "sound": self._refresh_sound,
+            "network": self._refresh_network,
+            "bluetooth": self._refresh_bluetooth,
+            "power": self._refresh_power,
+            "personal": self._refresh_personal,
+            "apps": lambda: (self._refresh_downloads(), self._refresh_installed_apps()),
+            "storage": self._refresh_storage,
+            "system": self._refresh_startup,
+        }
+        fn = refreshers.get(pid)
+        if fn:
+            fn()
+
+    # ================ 1. HOME PAGE ================
+    def _build_home_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        # Hero Banner
+        hero_grp = Adw.PreferencesGroup()
+        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18, css_classes=["hero-card"])
+        ico = Gtk.Image.new_from_icon_name("computer-symbolic")
+        ico.set_pixel_size(52)
+        hero.append(ico)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
+        info.append(Gtk.Label(label="ThinkPad P14s Gen 5", xalign=0, css_classes=["title-2"]))
+        info.append(Gtk.Label(label=f"swindows-ubuntu · Ubuntu 24.04.5 LTS · Kernel {platform.release()}", xalign=0, css_classes=["dim-label"]))
+
+        pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=4)
+        self.home_bat_pill = Gtk.Label(label="バッテリー ...", css_classes=["stat-pill"])
+        self.home_wifi_pill = Gtk.Label(label="Wi-Fi ...", css_classes=["stat-pill"])
+        self.home_disk_pill = Gtk.Label(label="空き容量 ...", css_classes=["stat-pill"])
+        pills.append(self.home_bat_pill)
+        pills.append(self.home_wifi_pill)
+        pills.append(self.home_disk_pill)
+        info.append(pills)
+        hero.append(info)
+        hero_grp.add(hero)
+        page.add(hero_grp)
+
+        # Quick Cards Grid (2x2)
+        q_grp = Adw.PreferencesGroup(title="よく使う設定")
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
+        cards = [
+            (0, 0, "video-display-symbolic", "ディスプレイ管理", "解像度・拡大縮小・マルチモニター配置", "display"),
+            (1, 0, "system-software-install-symbolic", "アプリ追加・管理", ".AppImage / .deb / Flathub の導入と削除", "apps"),
+            (0, 1, "battery-good-symbolic", "バッテリー充電保護", "75–80% 保護モードや外出時 100% 切替", "power"),
+            (1, 1, "preferences-desktop-theme-symbolic", "個人用設定・タスクバー", "テーマ・バー配置・ランチャー項目編集", "personal"),
+        ]
+        for col, row_i, icon, title, desc, target in cards:
+            btn = Gtk.Button(css_classes=["quick-tile"])
+            b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            im = Gtk.Image.new_from_icon_name(icon)
+            im.set_pixel_size(26)
+            b.append(im)
+            tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+            tb.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+            tb.append(Gtk.Label(label=desc, xalign=0, css_classes=["caption", "dim-label"], wrap=True))
+            b.append(tb)
+            btn.set_child(b)
+            btn.connect("clicked", lambda _b, t=target: self.jump_to(t))
+            grid.attach(btn, col, row_i, 1, 1)
+        q_grp.add(grid)
+        page.add(q_grp)
+
+        # Recent downloads alert
+        self.home_dl_grp = Adw.PreferencesGroup(title="ダウンロード済みのインストーラー")
+        self._home_dl_rows: list[Gtk.Widget] = []
+        page.add(self.home_dl_grp)
+        return page
+
+    def _refresh_home(self):
+        def work():
+            cap = read_sys("/sys/class/power_supply/BAT0/capacity", "?")
+            st = read_sys("/sys/class/power_supply/BAT0/status", "")
+            active = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"], timeout=2.5)
+            conn = [l.split(":", 1)[1] for l in active.splitlines() if l.startswith("yes:")]
+            u = shutil.disk_usage("/")
+            found = []
+            if DOWNLOADS_DIR.is_dir():
+                found = [
+                    p for p in sorted(DOWNLOADS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+                    if p.is_file() and p.suffix.lower() in (".appimage", ".deb")
+                ][:4]
+            return cap, st, conn, u, found
+
+        def apply(res):
+            if isinstance(res, Exception):
+                return
+            cap, st, conn, u, found = res
+            self.home_bat_pill.set_label(f"バッテリー {cap}% ({st})" if st else f"バッテリー {cap}%")
+            self.home_wifi_pill.set_label(f"Wi-Fi: {conn[0]}" if conn else "Wi-Fi: 未接続")
+            self.home_disk_pill.set_label(f"空き {u.free/(1024**3):.1f} GB")
+            self._clear_rows(self.home_dl_grp, self._home_dl_rows)
+            if not found:
+                row = Adw.ActionRow(title="未導入の .AppImage / .deb はありません", subtitle="ブラウザでダウンロードするとここに表示されます")
+                self.home_dl_grp.add(row)
+                self._home_dl_rows.append(row)
+            else:
+                for p in found:
+                    row = Adw.ActionRow(title=p.name, subtitle=f"{p.stat().st_size/(1024*1024):.1f} MB · クリックして追加")
+                    b = Gtk.Button(label="導入", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+                    b.connect("clicked", lambda _b, path=p: self._run_file_installer(path))
+                    row.add_suffix(b)
+                    self.home_dl_grp.add(row)
+                    self._home_dl_rows.append(row)
+
+        self._bg("home", work, apply)
+
+    # ================ 2. DISPLAY PAGE ================
+    def _build_display_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        arr_group = Adw.PreferencesGroup(
+            title="ディスプレイの配置",
+            description="モニターをクリックして選択し、複数接続時はドラッグで位置を調整できます。",
+        )
+        self.monitor_canvas = MonitorCanvas(self._select_monitor, self._on_monitor_dragged)
+        arr_group.add(self.monitor_canvas)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=10, halign=Gtk.Align.END)
+        for label, cb in [
+            ("再検出", lambda *_: self._refresh_displays()),
+            ("左に配置", lambda *_: self._snap_selected("left")),
+            ("右に配置", lambda *_: self._snap_selected("right")),
+            ("上に配置", lambda *_: self._snap_selected("top")),
+            ("自動配置リセット", lambda *_: self._reset_displays()),
+        ]:
+            b = Gtk.Button(label=label)
+            b.connect("clicked", cb)
+            btn_box.append(b)
+        arr_group.add(btn_box)
+        page.add(arr_group)
+
+        # Brightness right on Display page (Windows 11 style)
+        br_group = Adw.PreferencesGroup(title="明るさ")
+        self.disp_br_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+        self.disp_br_scale.set_draw_value(False)
+        self.disp_br_scale.add_css_class("wide-slider")
+        self.disp_br_scale.connect("value-changed", self._on_disp_br_changed)
+        self.disp_br_lbl = Gtk.Label(label="--%", css_classes=["pct-label"])
+        br_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, valign=Gtk.Align.CENTER)
+        br_box.append(self.disp_br_scale)
+        br_box.append(self.disp_br_lbl)
+        br_row = Adw.ActionRow(title="内蔵ディスプレイの明るさ", subtitle="バックライト輝度")
+        br_row.add_suffix(br_box)
+        br_group.add(br_row)
+        page.add(br_group)
+
+        # Selected monitor settings
+        self.disp_group = Adw.PreferencesGroup(title="選択中のディスプレイ設定")
+
+        self.disp_enabled_row = Adw.SwitchRow(title="このディスプレイを使用する")
+        self.disp_enabled_row.connect("notify::active", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_enabled_row)
+
+        self.disp_res_row = Adw.ComboRow(title="解像度とリフレッシュレート")
+        self.disp_res_row.connect("notify::selected", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_res_row)
+
+        self.disp_scale_row = Adw.ComboRow(title="拡大/縮小（スケール）")
+        self.disp_scale_row.set_model(Gtk.StringList.new([f"{int(round(s*100))}%" for s in SCALES]))
+        self.disp_scale_row.connect("notify::selected", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_scale_row)
+
+        self.disp_rot_row = Adw.ComboRow(title="画面の向き")
+        self.disp_rot_row.set_model(Gtk.StringList.new([label for _, label in TRANSFORMS]))
+        self.disp_rot_row.connect("notify::selected", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_rot_row)
+
+        self.disp_x_row = Adw.SpinRow.new_with_range(-10000, 10000, 10)
+        self.disp_x_row.set_title("X 座標（横位置）")
+        self.disp_x_row.connect("notify::value", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_x_row)
+
+        self.disp_y_row = Adw.SpinRow.new_with_range(-10000, 10000, 10)
+        self.disp_y_row.set_title("Y 座標（縦位置）")
+        self.disp_y_row.connect("notify::value", self._on_disp_field_changed)
+        self.disp_group.add(self.disp_y_row)
+
+        apply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=12, halign=Gtk.Align.END)
+        apply_btn = Gtk.Button(label="変更を適用", css_classes=["suggested-action", "pill"])
+        apply_btn.connect("clicked", lambda *_: self._apply_displays())
+        apply_row.append(apply_btn)
+        self.disp_group.add(apply_row)
+
+        page.add(self.disp_group)
+
+        # Tablet / Sub-display (iPad / HDMI-A-1) group
+        tab_grp = Adw.PreferencesGroup(
+            title="タブレット・サブディスプレイ（iPad / OpenDisplay）",
+            description="USB 接続した iPad や外部 HDMI ディスプレイのモード・配置・スケールを切り替え、設定を保持します。",
+        )
+        self.tab_status_row = Adw.ActionRow(title="サブディスプレイ状態", subtitle="確認中...")
+        tab_grp.add(self.tab_status_row)
+
+        self.tab_mode_row = Adw.ComboRow(title="接続モード（HDMI-A-1）")
+        self.tab_mode_row.set_model(Gtk.StringList.new([
+            "オフ（未接続）",
+            "タブレット / iPad サブディスプレイ (1920×1440 @ 50Hz)",
+            "外部モニター / プロジェクター (1920×1080)",
+        ]))
+        tab_grp.add(self.tab_mode_row)
+
+        self.tab_side_row = Adw.ComboRow(title="タブレットの配置位置")
+        self.tab_side_row.set_model(Gtk.StringList.new(["メイン画面の左", "メイン画面の右", "メイン画面の上"]))
+        tab_grp.add(self.tab_side_row)
+
+        self.tab_scale_row = Adw.ComboRow(title="タブレットの拡大/縮小（スケール）")
+        self.tab_scale_row.set_model(Gtk.StringList.new(["100%", "125%", "150%", "175%", "200%"]))
+        tab_grp.add(self.tab_scale_row)
+
+        tab_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=10, halign=Gtk.Align.END)
+        detect_btn = Gtk.Button(label="USB/HDMI 自動再検出")
+        detect_btn.connect("clicked", lambda *_: self._detect_tablet())
+        svc_btn = Gtk.Button(label="配信サービス再起動")
+        svc_btn.connect("clicked", lambda *_: self._restart_tablet_service())
+        tab_apply = Gtk.Button(label="タブレット設定を適用", css_classes=["suggested-action", "pill"])
+        tab_apply.connect("clicked", lambda *_: self._apply_tablet_settings())
+        tab_btns.append(detect_btn)
+        tab_btns.append(svc_btn)
+        tab_btns.append(tab_apply)
+        tab_grp.add(tab_btns)
+        page.add(tab_grp)
+        return page
+
+    def _stop_disp_poll(self):
+        if self._disp_poll_id is not None:
+            GLib.source_remove(self._disp_poll_id)
+            self._disp_poll_id = None
+        return False
+
+    def _start_disp_poll(self):
+        if self._disp_poll_id is not None:
+            return
+        def tick():
+            if self.stack.get_visible_child_name() != "display":
+                self._disp_poll_id = None
+                return False
+            if self.monitor_canvas._drag_name is None:
+                def check():
+                    resp = shoji_ipc("outputs.list")
+                    r = resp.get("result", {})
+                    sig = json.dumps(
+                        (
+                            [(o["name"], o["enabled"], o.get("resolution"), o.get("scale")) for o in r.get("outputs", [])],
+                            r.get("hdmiMode"),
+                        ),
+                        sort_keys=True,
+                    )
+                    return sig
+                def done(sig):
+                    if not isinstance(sig, Exception) and sig != self._last_disp_sig:
+                        self._last_disp_sig = sig
+                        self._refresh_displays()
+                self._bg("disp_poll", check, done)
+            return True
+        self._disp_poll_id = GLib.timeout_add_seconds(3, tick)
+
+    def _on_disp_br_changed(self, scale):
+        v = int(scale.get_value())
+        self.disp_br_lbl.set_label(f"{v}%")
+        if not self._syncing_display_ui:
+            self._debounce("brightness", 60, lambda val=v: subprocess.Popen(["brightnessctl", "set", f"{val}%"]))
+
+    def _refresh_displays(self):
+        def work():
+            cur_b = run_cmd(["brightnessctl", "g"], timeout=2.0)
+            max_b = run_cmd(["brightnessctl", "m"], timeout=2.0)
+            resp = shoji_ipc("outputs.list")
+            svc = run_cmd(["systemctl", "--user", "is-active", "shoji-ipad-od.service"], timeout=2.0)
+            return cur_b, max_b, resp, svc
+
+        def apply(res):
+            if isinstance(res, Exception):
+                self.toast(f"ディスプレイ取得エラー: {res}")
+                return
+            cur_b, max_b, resp, svc = res
+            self._syncing_display_ui = True
+            try:
+                pct = int(round(float(cur_b) / float(max_b) * 100.0))
+                self.disp_br_scale.set_value(pct)
+                self.disp_br_lbl.set_label(f"{pct}%")
+            except Exception:
+                pass
+            result = resp.get("result", {})
+            self.monitors = result.get("outputs", [])
+            if not self.selected_monitor or not any(m["name"] == self.selected_monitor for m in self.monitors):
+                self.selected_monitor = self.monitors[0]["name"] if self.monitors else None
+            self.monitor_canvas.set_monitors(self.monitors, self.selected_monitor)
+
+            hmode = result.get("hdmiMode", "none")
+            tside = result.get("tabletSide", "left")
+            tscale = float(result.get("tabletScale", 1.0))
+            mode_map = {"none": 0, "ipad": 1, "presentation": 2}
+            side_map = {"left": 0, "right": 1, "top": 2}
+            tscales = [1.0, 1.25, 1.5, 1.75, 2.0]
+            self.tab_mode_row.set_selected(mode_map.get(hmode, 0))
+            self.tab_side_row.set_selected(side_map.get(tside, 0))
+            self.tab_scale_row.set_selected(min(range(len(tscales)), key=lambda i: abs(tscales[i] - tscale)))
+            mode_ja = {"none": "オフ", "ipad": "タブレット / iPad 接続中", "presentation": "外部モニター"}.get(hmode, hmode)
+            svc_ja = "稼働中" if svc == "active" else "停止中"
+            self.tab_status_row.set_subtitle(f"モード: {mode_ja} · OpenDisplay 配信: {svc_ja}")
+            self._syncing_display_ui = False
+            self._populate_selected_monitor()
+
+        self._bg("displays", work, apply)
+
+    def _apply_tablet_settings(self):
+        modes = ["none", "ipad", "presentation"]
+        sides = ["left", "right", "top"]
+        tscales = [1.0, 1.25, 1.5, 1.75, 2.0]
+        mode = modes[self.tab_mode_row.get_selected()]
+        side = sides[self.tab_side_row.get_selected()]
+        scale = tscales[self.tab_scale_row.get_selected()]
+
+        def work():
+            shoji_ipc("outputs.setHdmiMode", {"mode": mode, "side": side, "scale": scale, "immediate": True})
+            ov = load_saved_overrides()
+            ov["_tablet"] = {"side": side, "scale": scale}
+            save_overrides(ov)
+            return True
+
+        def apply(res):
+            if isinstance(res, Exception):
+                self.toast(f"タブレット設定エラー: {res}")
+            else:
+                self.toast("タブレット・サブディスプレイ設定を適用しました")
+                GLib.timeout_add(350, lambda: (self._refresh_displays(), False)[1])
+
+        self._bg("tablet_apply", work, apply)
+
+    def _detect_tablet(self):
+        self.toast("USB / HDMI 接続を再検出中...")
+        self._bg(
+            "tablet_detect",
+            lambda: subprocess.run(["sudo", "-n", "/usr/local/sbin/hdmi-mode-detect"], capture_output=True, timeout=8),
+            lambda _: (self.toast("再検出が完了しました"), GLib.timeout_add(400, lambda: (self._refresh_displays(), False)[1])),
+        )
+
+    def _restart_tablet_service(self):
+        self.toast("iPad 配信サービスを再起動中...")
+        self._bg(
+            "tablet_svc",
+            lambda: subprocess.run(["systemctl", "--user", "restart", "iproxy-ipad.service", "shoji-ipad-od.service"], capture_output=True, timeout=6),
+            lambda _: (self.toast("配信サービスを再起動しました"), GLib.timeout_add(400, lambda: (self._refresh_displays(), False)[1])),
+        )
+
+    def _current_monitor(self) -> dict | None:
+        for m in self.monitors:
+            if m["name"] == self.selected_monitor:
+                return m
+        return None
+
+    def _select_monitor(self, name: str):
+        self.selected_monitor = name
+        self._populate_selected_monitor()
+
+    def _on_monitor_dragged(self, name: str, nx: int, ny: int):
+        if name == self.selected_monitor:
+            self._syncing_display_ui = True
+            self.disp_x_row.set_value(nx)
+            self.disp_y_row.set_value(ny)
+            self._syncing_display_ui = False
+
+    def _populate_selected_monitor(self):
+        m = self._current_monitor()
+        if not m:
+            return
+        self._syncing_display_ui = True
+        self.disp_group.set_title(f"選択中のディスプレイ: {m['name']}")
+        self.disp_enabled_row.set_active(bool(m.get("enabled", True)))
+
+        modes = m.get("availableModes") or []
+        seen = set()
+        self._res_modes_for_selected = ["best"]
+        labels = ["自動（最適）"]
+        cur = m.get("resolution")
+        sel_idx = 0
+        for md in sorted(modes, key=lambda x: (-x["width"], -x["height"], -(x.get("refreshRate") or 0))):
+            key = (md["width"], md["height"], round(md.get("refreshRate") or 60.0, 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            self._res_modes_for_selected.append(
+                {"width": md["width"], "height": md["height"], "refreshRate": md.get("refreshRate", 60.0)}
+            )
+            labels.append(f"{md['width']} × {md['height']} @ {md.get('refreshRate', 60.0):.2f} Hz")
+            if (
+                cur
+                and cur.get("width") == md["width"]
+                and cur.get("height") == md["height"]
+                and abs((cur.get("refreshRate") or 60.0) - (md.get("refreshRate") or 60.0)) < 0.5
+            ):
+                sel_idx = len(labels) - 1
+        self.disp_res_row.set_model(Gtk.StringList.new(labels))
+        self.disp_res_row.set_selected(sel_idx)
+
+        sc = float(m.get("scale") or 1.0)
+        sc_idx = min(range(len(SCALES)), key=lambda i: abs(SCALES[i] - sc))
+        self.disp_scale_row.set_selected(sc_idx)
+
+        tr = m.get("transform") or "normal"
+        tr_idx = next((i for i, (k, _) in enumerate(TRANSFORMS) if k == tr), 0)
+        self.disp_rot_row.set_selected(tr_idx)
+
+        pos = m.get("position") or {"x": 0, "y": 0}
+        self.disp_x_row.set_value(int(pos.get("x", 0)))
+        self.disp_y_row.set_value(int(pos.get("y", 0)))
+        self._syncing_display_ui = False
+
+    def _on_disp_field_changed(self, *_):
+        if self._syncing_display_ui:
+            return
+        m = self._current_monitor()
+        if not m:
+            return
+        m["enabled"] = self.disp_enabled_row.get_active()
+        r_idx = self.disp_res_row.get_selected()
+        if 0 <= r_idx < len(self._res_modes_for_selected):
+            chosen = self._res_modes_for_selected[r_idx]
+            if isinstance(chosen, dict):
+                m["resolution"] = chosen
+        m["scale"] = SCALES[self.disp_scale_row.get_selected()]
+        m["transform"] = TRANSFORMS[self.disp_rot_row.get_selected()][0]
+        m["position"] = {"x": int(self.disp_x_row.get_value()), "y": int(self.disp_y_row.get_value())}
+        self.monitor_canvas.queue_draw()
+
+    def _snap_selected(self, side: str):
+        if len(self.monitors) < 2 or not self.selected_monitor:
+            self.toast("2台以上のディスプレイ接続時に使用できます")
+            return
+        sel = self._current_monitor()
+        others = [m for m in self.monitors if m["name"] != self.selected_monitor and m.get("enabled", True)]
+        if not sel or not others:
+            return
+        ref = others[0]
+        rpos = ref.get("position") or {"x": 0, "y": 0}
+        rw, rh = self.monitor_canvas._logical_size(ref)
+        sw, sh = self.monitor_canvas._logical_size(sel)
+        if side == "left":
+            nx, ny = int(rpos["x"] - sw), int(rpos["y"])
+        elif side == "right":
+            nx, ny = int(rpos["x"] + rw), int(rpos["y"])
+        else:
+            nx, ny = int(rpos["x"]), int(rpos["y"] - sh)
+        sel["position"] = {"x": nx, "y": ny}
+        self._populate_selected_monitor()
+        self.monitor_canvas.queue_draw()
+
+    def _reset_displays(self):
+        try:
+            shoji_ipc("outputs.set", {"reset": True})
+            save_overrides({})
+            self.toast("ディスプレイ配置を自動設定にリセットしました")
+            GLib.timeout_add(300, lambda: (self._refresh_displays(), False)[1])
+        except Exception as exc:
+            self.toast(f"リセット失敗: {exc}")
+
+    def _apply_displays(self):
+        prev_overrides = load_saved_overrides()
+        new_overrides: dict[str, dict] = {}
+        for m in self.monitors:
+            entry: dict = {
+                "enabled": bool(m.get("enabled", True)),
+                "scale": float(m.get("scale") or 1.0),
+                "transform": m.get("transform") or "normal",
+                "position": m.get("position") or {"x": 0, "y": 0},
+            }
+            if m["name"] == self.selected_monitor:
+                r_idx = self.disp_res_row.get_selected()
+                if 0 <= r_idx < len(self._res_modes_for_selected):
+                    entry["resolution"] = self._res_modes_for_selected[r_idx]
+            elif m.get("resolution"):
+                r = m["resolution"]
+                entry["resolution"] = {
+                    "width": r["width"],
+                    "height": r["height"],
+                    "refreshRate": r.get("refreshRate", 60.0),
+                }
+            new_overrides[m["name"]] = entry
+
+        try:
+            shoji_ipc("outputs.set", {"overrides": new_overrides})
+        except Exception as exc:
+            self.toast(f"適用エラー: {exc}")
+            return
+
+        dlg = Adw.AlertDialog(
+            heading="ディスプレイ設定を維持しますか？",
+            body="15 秒以内に「維持する」を押さない場合、元の設定へ自動的に戻ります。",
+        )
+        dlg.add_response("revert", "元に戻す")
+        dlg.add_response("keep", "維持する")
+        dlg.set_response_appearance("keep", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("keep")
+
+        state = {"done": False, "sec": 15}
+
+        def revert():
+            if state["done"]:
+                return
+            state["done"] = True
+            try:
+                shoji_ipc("outputs.set", {"overrides": prev_overrides} if prev_overrides else {"reset": True})
+            except Exception:
+                pass
+            self._refresh_displays()
+            self.toast("元のディスプレイ設定に戻しました")
+
+        def tick():
+            if state["done"]:
+                return False
+            state["sec"] -= 1
+            if state["sec"] <= 0:
+                dlg.close()
+                revert()
+                return False
+            dlg.set_body(f"{state['sec']} 秒以内に「維持する」を押さない場合、元の設定へ自動的に戻ります。")
+            return True
+
+        def on_resp(_d, resp):
+            if resp == "keep":
+                state["done"] = True
+                save_overrides(new_overrides)
+                self.toast("ディスプレイ設定を保存しました")
+                GLib.timeout_add(250, lambda: (self._refresh_displays(), False)[1])
+            else:
+                revert()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+        GLib.timeout_add_seconds(1, tick)
+
+    # ================ 3. SOUND PAGE ================
+    def _build_sound_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        self._syncing_snd = False
+
+        out_grp = Adw.PreferencesGroup(title="出力（スピーカー・ヘッドホン）")
+        ref = Gtk.Button(label="更新")
+        ref.connect("clicked", lambda *_: self._refresh_sound())
+        out_grp.set_header_suffix(ref)
+
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.vol_scale.set_draw_value(False)
+        self.vol_scale.add_css_class("wide-slider")
+        self.vol_scale.connect("value-changed", self._on_vol_changed)
+        self.vol_lbl = Gtk.Label(label="--%", css_classes=["pct-label"])
+        self.vol_mute_btn = Gtk.ToggleButton(icon_name="audio-volume-muted-symbolic", tooltip_text="ミュート切替")
+        self.vol_mute_btn.connect("toggled", self._on_vol_mute)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        vbox.append(self.vol_mute_btn)
+        vbox.append(self.vol_scale)
+        vbox.append(self.vol_lbl)
+        vrow = Adw.ActionRow(title="マスター音量")
+        vrow.add_suffix(vbox)
+        out_grp.add(vrow)
+
+        self.sinks_grp = Adw.PreferencesGroup(title="出力デバイスを選択")
+        self._sink_rows: list[Gtk.Widget] = []
+        page.add(out_grp)
+        page.add(self.sinks_grp)
+
+        in_grp = Adw.PreferencesGroup(title="入力（マイク）")
+        self.mic_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.mic_scale.set_draw_value(False)
+        self.mic_scale.add_css_class("wide-slider")
+        self.mic_scale.connect("value-changed", self._on_mic_changed)
+        self.mic_lbl = Gtk.Label(label="--%", css_classes=["pct-label"])
+        self.mic_mute_btn = Gtk.ToggleButton(icon_name="microphone-sensitivity-muted-symbolic", tooltip_text="マイクミュート")
+        self.mic_mute_btn.connect("toggled", self._on_mic_mute)
+        mbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        mbox.append(self.mic_mute_btn)
+        mbox.append(self.mic_scale)
+        mbox.append(self.mic_lbl)
+        mrow = Adw.ActionRow(title="マイク入力音量")
+        mrow.add_suffix(mbox)
+        in_grp.add(mrow)
+        page.add(in_grp)
+
+        self.sources_grp = Adw.PreferencesGroup(title="入力デバイスを選択")
+        self._source_rows: list[Gtk.Widget] = []
+        page.add(self.sources_grp)
+        return page
+
+    def _refresh_sound(self):
+        def apply(res):
+            if isinstance(res, Exception):
+                return
+            sinks, sources = res
+            self._syncing_snd = True
+            def_sink = next((s for s in sinks if s["default"]), sinks[0] if sinks else None)
+            if def_sink:
+                pct = int(round(def_sink["vol"] * 100))
+                self.vol_scale.set_value(min(max(pct, 0), 100))
+                self.vol_lbl.set_label(f"{pct}%")
+                self.vol_mute_btn.set_active(def_sink["muted"])
+
+            self._clear_rows(self.sinks_grp, self._sink_rows)
+            for s in sinks:
+                row = Adw.ActionRow(title=s["name"], subtitle="使用中" if s["default"] else "クリックで切替")
+                btn = Gtk.Button(
+                    label="使用中" if s["default"] else "選択",
+                    valign=Gtk.Align.CENTER,
+                    css_classes=["suggested-action"] if s["default"] else [],
+                )
+                btn.set_sensitive(not s["default"])
+                btn.connect("clicked", lambda _b, nid=s["id"]: self._bg("sink_set", lambda n=nid: run_cmd(["wpctl", "set-default", n], timeout=2.0), lambda _: self._refresh_sound()))
+                row.add_suffix(btn)
+                self.sinks_grp.add(row)
+                self._sink_rows.append(row)
+
+            def_src = next((s for s in sources if s["default"]), sources[0] if sources else None)
+            if def_src:
+                mpct = int(round(def_src["vol"] * 100))
+                self.mic_scale.set_value(min(max(mpct, 0), 100))
+                self.mic_lbl.set_label(f"{mpct}%")
+                self.mic_mute_btn.set_active(def_src["muted"])
+
+            self._clear_rows(self.sources_grp, self._source_rows)
+            for s in sources:
+                row = Adw.ActionRow(title=s["name"], subtitle="使用中" if s["default"] else "クリックで切替")
+                btn = Gtk.Button(
+                    label="使用中" if s["default"] else "選択",
+                    valign=Gtk.Align.CENTER,
+                    css_classes=["suggested-action"] if s["default"] else [],
+                )
+                btn.set_sensitive(not s["default"])
+                btn.connect("clicked", lambda _b, nid=s["id"]: self._bg("src_set", lambda n=nid: run_cmd(["wpctl", "set-default", n], timeout=2.0), lambda _: self._refresh_sound()))
+                row.add_suffix(btn)
+                self.sources_grp.add(row)
+                self._source_rows.append(row)
+            self._syncing_snd = False
+
+        self._bg("sound", parse_wpctl_nodes, apply)
+
+    def _on_vol_changed(self, scale):
+        v = int(scale.get_value())
+        self.vol_lbl.set_label(f"{v}%")
+        if not self._syncing_snd:
+            self._debounce("vol", 60, lambda val=v: subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{val}%"]))
+
+    def _on_vol_mute(self, btn):
+        if not self._syncing_snd:
+            subprocess.Popen(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if btn.get_active() else "0"])
+
+    def _on_mic_changed(self, scale):
+        v = int(scale.get_value())
+        self.mic_lbl.set_label(f"{v}%")
+        if not self._syncing_snd:
+            self._debounce("mic", 60, lambda val=v: subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{val}%"]))
+
+    def _on_mic_mute(self, btn):
+        if not self._syncing_snd:
+            subprocess.Popen(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if btn.get_active() else "0"])
+
+    # ================ 4. NETWORK PAGE ================
+    def _build_network_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        self._syncing_net = False
+
+        top = Adw.PreferencesGroup(title="Wi-Fi")
+        scan_btn = Gtk.Button(label="再スキャン")
+        scan_btn.connect("clicked", lambda *_: self._refresh_network(rescan=True))
+        top.set_header_suffix(scan_btn)
+
+        self.wifi_switch = Adw.SwitchRow(title="Wi-Fi を有効にする")
+        self.wifi_switch.connect("notify::active", self._on_wifi_toggle)
+        top.add(self.wifi_switch)
+        self.wifi_ip_row = Adw.ActionRow(title="現在の接続と IP アドレス", subtitle="確認中...")
+        top.add(self.wifi_ip_row)
+        page.add(top)
+
+        self.wifi_list_grp = Adw.PreferencesGroup(title="利用可能な Wi-Fi ネットワーク")
+        self._wifi_rows: list[Gtk.Widget] = []
+        page.add(self.wifi_list_grp)
+        return page
+
+    def _refresh_network(self, rescan: bool = False):
+        def work():
+            wifi_on = run_cmd(["nmcli", "radio", "wifi"], timeout=2.5) == "enabled"
+            ips = run_cmd(["hostname", "-I"], timeout=2.0)
+            nets = []
+            if wifi_on:
+                cmd = ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]
+                if rescan:
+                    cmd += ["--rescan", "yes"]
+                out = run_cmd(cmd, timeout=8.0)
+                seen = set()
+                for line in out.splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 4:
+                        active, ssid, sig, sec = parts[0] == "yes", parts[1].strip(), parts[2], parts[3]
+                        if ssid and ssid not in seen:
+                            seen.add(ssid)
+                            nets.append((active, ssid, sig, sec))
+            return wifi_on, ips, nets[:12]
+
+        def apply(res):
+            if isinstance(res, Exception):
+                return
+            wifi_on, ips, nets = res
+            self._syncing_net = True
+            self.wifi_switch.set_active(wifi_on)
+            self.wifi_ip_row.set_subtitle(ips or "未取得")
+            self._syncing_net = False
+            if not wifi_on:
+                self._clear_rows(self.wifi_list_grp, self._wifi_rows)
+                r = Adw.ActionRow(title="Wi-Fi はオフです")
+                self.wifi_list_grp.add(r)
+                self._wifi_rows.append(r)
+                return
+            self._render_wifi(nets)
+
+        self._bg("network", work, apply)
+
+    def _render_wifi(self, nets):
+        self._clear_rows(self.wifi_list_grp, self._wifi_rows)
+        for active, ssid, sig, sec in nets:
+            row = Adw.ActionRow(title=ssid, subtitle=f"電波 {sig}% · {sec or 'オープン'}" + (" · 接続中" if active else ""))
+            btn = Gtk.Button(
+                label="接続中" if active else "接続",
+                valign=Gtk.Align.CENTER,
+                css_classes=["suggested-action"] if active else [],
+            )
+            btn.set_sensitive(not active)
+            btn.connect("clicked", lambda _b, s=ssid, sc=sec: self._connect_wifi(s, sc))
+            row.add_suffix(btn)
+            self.wifi_list_grp.add(row)
+            self._wifi_rows.append(row)
+        return False
+
+    def _connect_wifi(self, ssid: str, sec: str):
+        self.toast(f"「{ssid}」へ接続中...")
+        def worker():
+            res = subprocess.run(["nmcli", "dev", "wifi", "connect", ssid], capture_output=True, text=True, timeout=15)
+            if res.returncode == 0:
+                GLib.idle_add(lambda: (self.toast(f"「{ssid}」に接続しました"), self._refresh_network(), False)[2])
+            else:
+                GLib.idle_add(lambda: self._ask_wifi_password(ssid))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_wifi_password(self, ssid: str):
+        dlg = Adw.AlertDialog(heading=f"「{ssid}」のパスワード", body="Wi-Fi パスワードを入力してください。")
+        entry = Gtk.PasswordEntry(show_peek_icon=True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "キャンセル")
+        dlg.add_response("ok", "接続")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        def on_resp(_d, resp):
+            if resp == "ok":
+                pw = entry.get_text()
+                def worker():
+                    r = subprocess.run(["nmcli", "dev", "wifi", "connect", ssid, "password", pw], capture_output=True, text=True, timeout=20)
+                    GLib.idle_add(lambda: (
+                        self.toast(f"「{ssid}」に接続しました" if r.returncode == 0 else "接続に失敗しました（パスワードを確認）"),
+                        self._refresh_network(),
+                        False,
+                    )[2])
+                threading.Thread(target=worker, daemon=True).start()
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+        return False
+
+    def _on_wifi_toggle(self, row, _):
+        if not self._syncing_net:
+            subprocess.Popen(["nmcli", "radio", "wifi", "on" if row.get_active() else "off"])
+            GLib.timeout_add(800, lambda: (self._refresh_network(), False)[1])
+
+    # ================ 5. BLUETOOTH PAGE ================
+    def _build_bluetooth_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        self._syncing_bt = False
+
+        top = Adw.PreferencesGroup(title="Bluetooth")
+        ref = Gtk.Button(label="更新")
+        ref.connect("clicked", lambda *_: self._refresh_bluetooth())
+        top.set_header_suffix(ref)
+        self.bt_switch = Adw.SwitchRow(title="Bluetooth を有効にする")
+        self.bt_switch.connect("notify::active", self._on_bt_toggle)
+        top.add(self.bt_switch)
+        page.add(top)
+
+        self.bt_list_grp = Adw.PreferencesGroup(title="ペアリング済み・検出デバイス")
+        self._bt_rows: list[Gtk.Widget] = []
+        page.add(self.bt_list_grp)
+        return page
+
+    def _refresh_bluetooth(self):
+        def work():
+            powered = "Powered: yes" in run_cmd(["bluetoothctl", "show"], timeout=2.5)
+            all_devs = []
+            if powered:
+                connected_set = {
+                    l.split(" ", 2)[1]
+                    for l in run_cmd(["bluetoothctl", "devices", "Connected"], timeout=2.5).splitlines()
+                    if len(l.split(" ", 2)) >= 3
+                }
+                for l in run_cmd(["bluetoothctl", "devices"], timeout=2.5).splitlines():
+                    parts = l.split(" ", 2)
+                    if len(parts) >= 3:
+                        all_devs.append((parts[1], parts[2], parts[1] in connected_set))
+                all_devs.sort(key=lambda x: (not x[2], x[1].lower()))
+            return powered, all_devs[:20]
+
+        def apply(res):
+            if isinstance(res, Exception):
+                return
+            powered, all_devs = res
+            self._syncing_bt = True
+            self.bt_switch.set_active(powered)
+            self._syncing_bt = False
+            self._clear_rows(self.bt_list_grp, self._bt_rows)
+            if not powered:
+                r = Adw.ActionRow(title="Bluetooth はオフです")
+                self.bt_list_grp.add(r)
+                self._bt_rows.append(r)
+                return
+            if not all_devs:
+                r = Adw.ActionRow(title="登録済みデバイスがありません")
+                self.bt_list_grp.add(r)
+                self._bt_rows.append(r)
+                return
+            for mac, name, is_conn in all_devs:
+                row = Adw.ActionRow(title=name, subtitle=f"{mac} · {'接続中' if is_conn else '未接続'}")
+                btn = Gtk.Button(
+                    label="切断" if is_conn else "接続",
+                    valign=Gtk.Align.CENTER,
+                    css_classes=["destructive-action"] if is_conn else ["suggested-action"],
+                )
+                btn.connect("clicked", lambda _b, m=mac, c=is_conn, n=name: self._bt_action(m, not c, n))
+                row.add_suffix(btn)
+                self.bt_list_grp.add(row)
+                self._bt_rows.append(row)
+
+        self._bg("bluetooth", work, apply)
+
+    def _bt_action(self, mac: str, connect: bool, name: str):
+        self.toast(f"「{name}」を{'接続' if connect else '切断'}中...")
+        def worker():
+            run_cmd(["bluetoothctl", "connect" if connect else "disconnect", mac], timeout=12.0)
+            GLib.idle_add(lambda: (self._refresh_bluetooth(), False)[1])
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_bt_toggle(self, row, _):
+        if not self._syncing_bt:
+            subprocess.Popen(["bluetoothctl", "power", "on" if row.get_active() else "off"])
+            GLib.timeout_add(700, lambda: (self._refresh_bluetooth(), False)[1])
+
+    # ================ 6. POWER PAGE ================
+    def _build_power_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        bat_grp = Adw.PreferencesGroup(title="バッテリー状態（ThinkPad BAT0）")
+        self.bat_cap_row = Adw.ActionRow(title="残量と状態", subtitle="読み込み中...")
+        self.bat_health_row = Adw.ActionRow(title="バッテリー健康度・サイクル数", subtitle="読み込み中...")
+        self.bat_thresh_row = Adw.ActionRow(title="現在の充電保護しきい値", subtitle="読み込み中...")
+        bat_grp.add(self.bat_cap_row)
+        bat_grp.add(self.bat_health_row)
+        bat_grp.add(self.bat_thresh_row)
+        page.add(bat_grp)
+
+        care_grp = Adw.PreferencesGroup(
+            title="充電保護モード（ワンクリック切替）",
+            description="普段は 75–80% でバッテリー劣化を防ぎ、外出前だけ 100% 充電へ切り替えられます。",
+        )
+        modes_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=6)
+        for label, start, stop in [
+            ("長寿命 (75–80%)", 75, 80),
+            ("バランス (85–90%)", 85, 90),
+            ("外出用フル充電 (95–100%)", 95, 100),
+        ]:
+            b = Gtk.Button(label=label, css_classes=["pill"])
+            b.connect("clicked", lambda _b, s=start, e=stop: self._set_charge_thresh(s, e))
+            modes_box.append(b)
+        care_grp.add(modes_box)
+        page.add(care_grp)
+
+        act_grp = Adw.PreferencesGroup(title="電源アクション")
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=6)
+        for label, cmd, cls in [
+            ("スリープ", ["systemctl", "suspend"], []),
+            ("再起動", ["systemctl", "reboot"], []),
+            ("シャットダウン", ["systemctl", "poweroff"], ["destructive-action"]),
+        ]:
+            b = Gtk.Button(label=label, css_classes=cls)
+            b.connect("clicked", lambda _b, c=cmd: subprocess.Popen(c))
+            btn_row.append(b)
+        act_grp.add(btn_row)
+        page.add(act_grp)
+        return page
+
+    def _refresh_power(self):
+        cap = read_sys("/sys/class/power_supply/BAT0/capacity", "?")
+        st = read_sys("/sys/class/power_supply/BAT0/status", "?")
+        pw_uw = read_sys("/sys/class/power_supply/BAT0/power_now", "")
+        watts = f" · {int(pw_uw)/1e6:.1f} W" if pw_uw.isdigit() else ""
+        self.bat_cap_row.set_subtitle(f"{cap}% ({st}){watts}")
+
+        full = read_sys("/sys/class/power_supply/BAT0/energy_full", "")
+        design = read_sys("/sys/class/power_supply/BAT0/energy_full_design", "")
+        cyc = read_sys("/sys/class/power_supply/BAT0/cycle_count", "?")
+        health = f"{int(full)/int(design)*100:.1f}%" if full.isdigit() and design.isdigit() and int(design) > 0 else "?"
+        self.bat_health_row.set_subtitle(f"最大容量 {health} · 充放電サイクル {cyc} 回")
+
+        start = read_sys("/sys/class/power_supply/BAT0/charge_control_start_threshold", "?")
+        stop = read_sys("/sys/class/power_supply/BAT0/charge_control_end_threshold", "?")
+        self.bat_thresh_row.set_subtitle(f"{start}% で充電開始 / {stop}% で充電停止")
+
+    def _set_charge_thresh(self, start: int, stop: int):
+        res = subprocess.run(["sudo", "-n", "tlp", "setcharge", str(start), str(stop), "BAT0"], capture_output=True, text=True)
+        if res.returncode == 0:
+            self.toast(f"充電しきい値を {start}%–{stop}% に設定しました")
+            self._refresh_power()
+        else:
+            self.toast("しきい値の変更に失敗しました")
+
+    # ================ 7. PERSONALIZATION & TASKBAR PAGE ================
+    def _build_personal_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        self._syncing_pers = False
+
+        theme_grp = Adw.PreferencesGroup(title="外観テーマ・アクセント")
+        self.theme_row = Adw.ComboRow(title="カラースキーム")
+        self.theme_row.set_model(Gtk.StringList.new(["ダーク", "ライト", "標準"]))
+        self.theme_row.connect("notify::selected", self._on_theme_changed)
+        theme_grp.add(self.theme_row)
+
+        self.accent_row = Adw.ComboRow(
+            title="アクセントカラー",
+            subtitle="バー・ランチャー・ウィンドウ枠の強調色",
+        )
+        self.accent_row.set_model(Gtk.StringList.new([lbl for _v, lbl in ACCENT_PRESETS]))
+        self.accent_row.connect("notify::selected", self._on_bar_style_changed)
+        theme_grp.add(self.accent_row)
+
+        self.accent_only_row = Adw.SwitchRow(
+            title="ベースを無彩色ダークに保つ（アクセントのみ着色）",
+            subtitle="背景やバーへの色被りを抑え、アクセント箇所のみ着色します",
+        )
+        self.accent_only_row.connect("notify::active", self._on_bar_style_changed)
+        theme_grp.add(self.accent_only_row)
+
+        self.palette_row = Adw.ComboRow(
+            title="カラーパレット",
+            subtitle="Material 3 配色アルゴリズム",
+        )
+        self.palette_row.set_model(Gtk.StringList.new([lbl for _v, lbl in PALETTE_PRESETS]))
+        self.palette_row.connect("notify::selected", self._on_bar_style_changed)
+        theme_grp.add(self.palette_row)
+        page.add(theme_grp)
+
+        lg_grp = Adw.PreferencesGroup(
+            title="Liquid Glass（ドラッグ効果）",
+            description="ドラッグ中のウィンドウ透過・ガラス厚み・ベゼル幅・角丸を調整します。変更後すぐ反映されます。",
+        )
+        lg_reset_btn = Gtk.Button(label="デフォルトに戻す")
+        lg_reset_btn.connect("clicked", lambda *_: self._reset_liquid_glass())
+        lg_grp.set_header_suffix(lg_reset_btn)
+        self._lg_sliders: dict[str, tuple[Gtk.Scale, Gtk.Label, str]] = {}
+        lg_specs = [
+            ("windowOpacity", "ウィンドウ不透明度", "低いほど透明なガラス、高いほど中身が見やすい", 0.05, 0.80, 0.01, "{:.0%}"),
+            ("thickness", "ガラスの厚み・屈折の強さ", "曲面の屈折量とレンズの厚み", 0.20, 1.60, 0.02, "{:.2f}"),
+            ("bezelDepth", "ベゼル幅", "外周の湾曲する縁の幅", 0.06, 0.26, 0.01, "{:.2f}"),
+            ("cornerRadiusPx", "角丸の大きさ", "ドラッグ中の丸み（px）", 8.0, 40.0, 1.0, "{:.0f} px"),
+            ("chromaticShift", "色収差（プリズム）", "エッジの虹色分散の強さ", 0.00, 2.00, 0.05, "{:.2f}"),
+            ("zoom", "レンズ拡大率", "ガラス越しの中央倍率", 1.00, 1.20, 0.01, "{:.2f}x"),
+        ]
+        for key, title, subtitle, lo, hi, step, fmt in lg_specs:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+            scale.set_size_request(180, -1)
+            scale.set_draw_value(False)
+            val_lbl = Gtk.Label(width_chars=7, xalign=1.0, css_classes=["dim-label", "numeric"])
+            scale.connect("value-changed", self._on_liquid_glass_changed, key, val_lbl, fmt)
+            box.append(scale)
+            box.append(val_lbl)
+            row.add_suffix(box)
+            lg_grp.add(row)
+            self._lg_sliders[key] = (scale, val_lbl, fmt)
+        page.add(lg_grp)
+
+        llg_grp = Adw.PreferencesGroup(
+            title="Liquid Glass（OS 全体・ランチャー）",
+            description="ランチャー・タスクバー・クイック設定・カレンダー・通知・OSD・ウィンドウ枠に共通適用される Liquid Glass の色味・ぼかし・屈折・光沢を微調整します。変更後すぐ反映されます。",
+        )
+        llg_reset_btn = Gtk.Button(label="デフォルトに戻す")
+        llg_reset_btn.connect("clicked", lambda *_: self._reset_launcher_glass())
+        llg_grp.set_header_suffix(llg_reset_btn)
+
+        self._llg_tint_hex = LAUNCHER_GLASS_DEFAULTS["tintColor"]
+        self.llg_tint_row = Adw.ComboRow(
+            title="ガラスのティント色",
+            subtitle="プリセットまたは右側のカラーボタンから任意の色を選択（リアルタイム反映）",
+        )
+        self.llg_tint_row.set_model(Gtk.StringList.new([lbl for _v, lbl in LAUNCHER_TINT_PRESETS]))
+        self.llg_tint_row.connect("notify::selected", self._on_launcher_tint_preset_changed)
+
+        # Inline Popover color picker (never spawns a separate modal XDG window)
+        self._llg_swatch_css = Gtk.CssProvider()
+        self._llg_swatch_box = Gtk.Box()
+        self._llg_swatch_box.set_size_request(20, 20)
+        self._llg_swatch_box.add_css_class("llg-tint-swatch")
+        self._llg_swatch_box.get_style_context().add_provider(
+            self._llg_swatch_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._llg_hex_lbl = Gtk.Label(label=self._llg_tint_hex, css_classes=["monospace", "dim-label"])
+        btn_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        btn_inner.append(self._llg_swatch_box)
+        btn_inner.append(self._llg_hex_lbl)
+
+        pop = Gtk.Popover()
+        pop_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            margin_top=10,
+            margin_bottom=10,
+            margin_start=12,
+            margin_end=12,
+        )
+        pop_box.set_size_request(250, -1)
+
+        hex_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hex_row.append(Gtk.Label(label="HEX", css_classes=["dim-label"]))
+        self._llg_hex_entry = Gtk.Entry(text=self._llg_tint_hex, hexpand=True)
+        self._llg_hex_entry.set_placeholder_text("#14161c")
+        self._llg_hex_entry.connect("activate", self._on_launcher_tint_hex_activate)
+        hex_apply_btn = Gtk.Button(label="適用")
+        hex_apply_btn.connect("clicked", self._on_launcher_tint_hex_activate)
+        hex_row.append(self._llg_hex_entry)
+        hex_row.append(hex_apply_btn)
+        pop_box.append(hex_row)
+
+        self._llg_rgb_scales: dict[str, tuple[Gtk.Scale, Gtk.Label]] = {}
+        for ch, ch_lbl in [("r", "R"), ("g", "G"), ("b", "B")]:
+            rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            rbox.append(Gtk.Label(label=ch_lbl, width_chars=2, css_classes=["dim-label", "monospace"]))
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 255, 1)
+            sc.set_hexpand(True)
+            sc.set_draw_value(False)
+            vl = Gtk.Label(width_chars=3, xalign=1.0, css_classes=["dim-label", "numeric"])
+            sc.connect("value-changed", self._on_launcher_tint_rgb_changed)
+            rbox.append(sc)
+            rbox.append(vl)
+            pop_box.append(rbox)
+            self._llg_rgb_scales[ch] = (sc, vl)
+
+        pop.set_child(pop_box)
+        self.llg_tint_btn = Gtk.MenuButton(valign=Gtk.Align.CENTER)
+        self.llg_tint_btn.set_child(btn_inner)
+        self.llg_tint_btn.set_popover(pop)
+        self.llg_tint_row.add_suffix(self.llg_tint_btn)
+        llg_grp.add(self.llg_tint_row)
+
+        self._llg_sliders: dict[str, tuple[Gtk.Scale, Gtk.Label, str]] = {}
+        llg_specs = [
+            ("tintOpacity", "ティントの濃さ（色味）", "上げるほど色がついて文字が見やすくなる（0% で完全透明）", 0.00, 0.85, 0.01, "{:.0%}"),
+            ("blurRadius", "フロストぼかし", "0 でクリアガラス、上げるほどすりガラス感が増す", 0, 10, 1, "{:.0f}"),
+            ("thickness", "ガラスの厚み・屈折の強さ", "曲面の屈折量とレンズの厚み", 0.20, 2.20, 0.02, "{:.2f}"),
+            ("bezelDepth", "ベゼル幅", "外周の湾曲する縁の幅", 0.06, 0.32, 0.01, "{:.2f}"),
+            ("cornerRadiusPx", "角丸の大きさ", "ランチャーの角丸（px）", 8.0, 40.0, 1.0, "{:.0f} px"),
+            ("chromaticShift", "色収差（プリズム）", "エッジの虹色分散の強さ", 0.00, 2.80, 0.05, "{:.2f}"),
+            ("zoom", "レンズ拡大率", "ガラス越しの中央倍率", 1.00, 1.22, 0.01, "{:.2f}x"),
+            ("rimStrength", "エッジ光沢の強さ", "ガラス縁のハイライト・グレア強度", 0.00, 1.50, 0.05, "{:.2f}"),
+        ]
+        for key, title, subtitle, lo, hi, step, fmt in llg_specs:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+            scale.set_size_request(180, -1)
+            scale.set_draw_value(False)
+            val_lbl = Gtk.Label(width_chars=7, xalign=1.0, css_classes=["dim-label", "numeric"])
+            scale.connect("value-changed", self._on_launcher_glass_changed, key, val_lbl, fmt)
+            box.append(scale)
+            box.append(val_lbl)
+            row.add_suffix(box)
+            llg_grp.add(row)
+            self._llg_sliders[key] = (scale, val_lbl, fmt)
+        page.add(llg_grp)
+
+        bar_grp = Adw.PreferencesGroup(title="タスクバーと時計（shoji-bar-4）")
+        self.bar_style_row = Adw.ComboRow(
+            title="タスクバーのスタイル",
+            subtitle="一体型フラットグラスまたは丸カプセル並びを切り替え",
+        )
+        self.bar_style_row.set_model(Gtk.StringList.new([lbl for _v, lbl in BAR_STYLE_PRESETS]))
+        self.bar_style_row.connect("notify::selected", self._on_bar_style_changed)
+        bar_grp.add(self.bar_style_row)
+
+        self.bar_pos_row = Adw.ComboRow(title="タスクバーの位置")
+        self.bar_pos_row.set_model(Gtk.StringList.new([lbl for _v, lbl in BAR_POS_PRESETS]))
+        self.bar_pos_row.connect("notify::selected", self._on_bar_style_changed)
+        bar_grp.add(self.bar_pos_row)
+
+        self.clock24_row = Adw.SwitchRow(title="24 時間表記を使う")
+        self.clock24_row.connect("notify::active", self._on_bar_toggle)
+        bar_grp.add(self.clock24_row)
+        self.clocksec_row = Adw.SwitchRow(title="時計に秒を表示する")
+        self.clocksec_row.connect("notify::active", self._on_bar_toggle)
+        bar_grp.add(self.clocksec_row)
+        page.add(bar_grp)
+
+        self.launch_grp = Adw.PreferencesGroup(
+            title="ランチャーのカスタム項目（フォルダ・URL・コマンド）",
+            description="Super キーで開くスタートメニューに追加されるショートカットを管理します。",
+        )
+        add_btn = Gtk.Button(label="項目を追加...", css_classes=["suggested-action"])
+        add_btn.connect("clicked", lambda *_: self._add_launcher_item_dialog())
+        self.launch_grp.set_header_suffix(add_btn)
+        self._launch_rows: list[Gtk.Widget] = []
+        page.add(self.launch_grp)
+        return page
+
+    def _refresh_personal(self):
+        self._syncing_pers = True
+        cs = run_cmd(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"])
+        if "prefer-dark" in cs:
+            self.theme_row.set_selected(0)
+        elif "prefer-light" in cs:
+            self.theme_row.set_selected(1)
+        else:
+            self.theme_row.set_selected(2)
+
+        bs = load_bar_settings()
+        self.clock24_row.set_active(bool(bs.get("clock_24h", True)))
+        self.clocksec_row.set_active(bool(bs.get("clock_seconds", False)))
+        self.accent_only_row.set_active(bool(bs.get("accent_only_dark", True)))
+
+        if bs.get("seed_from_wallpaper", False):
+            self.accent_row.set_selected(len(ACCENT_PRESETS) - 1)
+        else:
+            cur_seed = str(bs.get("seed", "#f97316")).lower()
+            idx = next((i for i, (v, _l) in enumerate(ACCENT_PRESETS) if v == cur_seed), 0)
+            self.accent_row.set_selected(idx)
+
+        cur_pal = str(bs.get("palette", "neutral"))
+        pal_idx = next((i for i, (v, _l) in enumerate(PALETTE_PRESETS) if v == cur_pal), 0)
+        self.palette_row.set_selected(pal_idx)
+
+        cur_style = str(bs.get("bar_style", "unified"))
+        st_idx = next((i for i, (v, _l) in enumerate(BAR_STYLE_PRESETS) if v == cur_style), 0)
+        self.bar_style_row.set_selected(st_idx)
+
+        cur_pos = str(bs.get("bar_position", "bottom"))
+        pos_idx = next((i for i, (v, _l) in enumerate(BAR_POS_PRESETS) if v == cur_pos), 0)
+        self.bar_pos_row.set_selected(pos_idx)
+
+        lg_cfg = load_liquid_glass_config()
+        for key, (scale, val_lbl, fmt) in self._lg_sliders.items():
+            v = float(lg_cfg.get(key, LIQUID_GLASS_DEFAULTS[key]))
+            scale.set_value(v)
+            val_lbl.set_label(fmt.format(v))
+
+        llg_cfg = load_launcher_glass_config()
+        self._sync_launcher_tint_ui(str(llg_cfg.get("tintColor", LAUNCHER_GLASS_DEFAULTS["tintColor"])))
+        for key, (scale, val_lbl, fmt) in self._llg_sliders.items():
+            v = float(llg_cfg.get(key, LAUNCHER_GLASS_DEFAULTS[key]))
+            scale.set_value(v)
+            val_lbl.set_label(fmt.format(v))
+        self._syncing_pers = False
+
+        self._clear_rows(self.launch_grp, self._launch_rows)
+        items = []
+        if LAUNCHER_ITEMS_PATH.exists():
+            try:
+                items = json.loads(LAUNCHER_ITEMS_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                items = []
+        for idx, it in enumerate(items):
+            row = Adw.ActionRow(title=it.get("name", ""), subtitle=f"{it.get('kind', 'path')} · {it.get('target', '')}")
+            rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"])
+            rm.connect("clicked", lambda _b, i=idx: self._delete_launcher_item(i))
+            row.add_suffix(rm)
+            self.launch_grp.add(row)
+            self._launch_rows.append(row)
+
+    def _on_theme_changed(self, row, _):
+        if self._syncing_pers:
+            return
+        vals = ["prefer-dark", "prefer-light", "default"]
+        chosen = vals[row.get_selected()]
+        subprocess.Popen(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", chosen])
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if chosen == "prefer-dark"
+            else Adw.ColorScheme.FORCE_LIGHT if chosen == "prefer-light"
+            else Adw.ColorScheme.DEFAULT
+        )
+        self.toast("外観テーマを変更しました")
+
+    def _on_bar_style_changed(self, *_):
+        if self._syncing_pers:
+            return
+        bs = load_bar_settings()
+        accent_val = ACCENT_PRESETS[self.accent_row.get_selected()][0]
+        if accent_val == "wallpaper":
+            bs["seed_from_wallpaper"] = True
+        else:
+            bs["seed_from_wallpaper"] = False
+            bs["seed"] = accent_val
+        bs["accent_only_dark"] = self.accent_only_row.get_active()
+        bs["palette"] = PALETTE_PRESETS[self.palette_row.get_selected()][0]
+        bs["bar_style"] = BAR_STYLE_PRESETS[self.bar_style_row.get_selected()][0]
+        bs["bar_position"] = BAR_POS_PRESETS[self.bar_pos_row.get_selected()][0]
+        save_bar_settings(bs, restart_bar=True)
+        self.toast("テーマ・タスクバー設定を反映しました")
+
+    def _sync_launcher_tint_ui(self, hex_color: str):
+        tint_hex, r, g, b = _parse_hex_rgb(hex_color)
+        self._llg_tint_hex = tint_hex
+        self._llg_swatch_css.load_from_string(
+            f".llg-tint-swatch {{ background-color: {tint_hex}; border-radius: 6px; border: 1px solid rgba(255,255,255,0.28); }}"
+        )
+        self._llg_hex_lbl.set_label(tint_hex)
+        self._llg_hex_entry.set_text(tint_hex)
+        ri, gi, bi = int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
+        for ch, val in [("r", ri), ("g", gi), ("b", bi)]:
+            sc, vl = self._llg_rgb_scales[ch]
+            sc.set_value(val)
+            vl.set_label(str(val))
+        preset_idx = next((i for i, (v, _l) in enumerate(LAUNCHER_TINT_PRESETS) if v == tint_hex), len(LAUNCHER_TINT_PRESETS) - 1)
+        self.llg_tint_row.set_selected(preset_idx)
+
+    def _on_launcher_tint_preset_changed(self, *_):
+        if self._syncing_pers:
+            return
+        idx = self.llg_tint_row.get_selected()
+        if 0 <= idx < len(LAUNCHER_TINT_PRESETS):
+            val = LAUNCHER_TINT_PRESETS[idx][0]
+            if val != "custom":
+                self._syncing_pers = True
+                self._sync_launcher_tint_ui(val)
+                self._syncing_pers = False
+                self._debounce("launcher_glass_save", 120, self._commit_launcher_glass)
+
+    def _on_launcher_tint_rgb_changed(self, *_):
+        if self._syncing_pers:
+            return
+        vals = {}
+        for ch in ("r", "g", "b"):
+            sc, vl = self._llg_rgb_scales[ch]
+            iv = max(0, min(255, int(round(sc.get_value()))))
+            vl.set_label(str(iv))
+            vals[ch] = iv
+        hex_color = f"#{vals['r']:02x}{vals['g']:02x}{vals['b']:02x}"
+        self._syncing_pers = True
+        self._sync_launcher_tint_ui(hex_color)
+        self._syncing_pers = False
+        self._debounce("launcher_glass_save", 150, self._commit_launcher_glass)
+
+    def _on_launcher_tint_hex_activate(self, *_):
+        raw = self._llg_hex_entry.get_text().strip()
+        tint_hex, _r, _g, _b = _parse_hex_rgb(raw)
+        self._syncing_pers = True
+        self._sync_launcher_tint_ui(tint_hex)
+        self._syncing_pers = False
+        self._debounce("launcher_glass_save", 80, self._commit_launcher_glass)
+
+    def _on_launcher_glass_changed(self, scale, key: str, val_lbl: Gtk.Label, fmt: str):
+        v = scale.get_value()
+        val_lbl.set_label(fmt.format(v))
+        if self._syncing_pers:
+            return
+        self._debounce("launcher_glass_save", 180, self._commit_launcher_glass)
+
+    def _commit_launcher_glass(self):
+        cfg = {key: scale.get_value() for key, (scale, _lbl, _fmt) in self._llg_sliders.items()}
+        cfg["tintColor"] = self._llg_tint_hex
+        ok = save_launcher_glass_config(cfg)
+        if ok:
+            self.toast("Win キー ランチャーの Liquid Glass 設定を反映しました")
+        else:
+            self.toast("Win キー ランチャーの Liquid Glass 設定を保存しました")
+
+    def _reset_launcher_glass(self):
+        self._syncing_pers = True
+        self._sync_launcher_tint_ui(LAUNCHER_GLASS_DEFAULTS["tintColor"])
+        for key, (scale, val_lbl, fmt) in self._llg_sliders.items():
+            v = LAUNCHER_GLASS_DEFAULTS[key]
+            scale.set_value(v)
+            val_lbl.set_label(fmt.format(v))
+        self._syncing_pers = False
+        self._commit_launcher_glass()
+
+    def _on_bar_toggle(self, *_):
+        if self._syncing_pers:
+            return
+        bs = load_bar_settings()
+        bs["clock_24h"] = self.clock24_row.get_active()
+        bs["clock_seconds"] = self.clocksec_row.get_active()
+        save_bar_settings(bs)
+        self.toast("タスクバー設定を保存しました")
+
+    def _on_liquid_glass_changed(self, scale, key: str, val_lbl: Gtk.Label, fmt: str):
+        v = scale.get_value()
+        val_lbl.set_label(fmt.format(v))
+        if self._syncing_pers:
+            return
+        self._debounce("liquid_glass_save", 180, self._commit_liquid_glass)
+
+    def _commit_liquid_glass(self):
+        cfg = {key: scale.get_value() for key, (scale, _lbl, _fmt) in self._lg_sliders.items()}
+        ok = save_liquid_glass_config(cfg)
+        if ok:
+            self.toast("Liquid Glass 設定を反映しました")
+        else:
+            self.toast("Liquid Glass 設定を保存しました")
+
+    def _reset_liquid_glass(self):
+        self._syncing_pers = True
+        for key, (scale, val_lbl, fmt) in self._lg_sliders.items():
+            v = LIQUID_GLASS_DEFAULTS[key]
+            scale.set_value(v)
+            val_lbl.set_label(fmt.format(v))
+        self._syncing_pers = False
+        self._commit_liquid_glass()
+
+    def _delete_launcher_item(self, idx: int):
+        try:
+            items = json.loads(LAUNCHER_ITEMS_PATH.read_text(encoding="utf-8"))
+            items.pop(idx)
+            LAUNCHER_ITEMS_PATH.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.toast("ランチャー項目を削除しました")
+            self._refresh_personal()
+        except Exception as exc:
+            self.toast(f"削除エラー: {exc}")
+
+    def _add_launcher_item_dialog(self):
+        dlg = Adw.AlertDialog(heading="ランチャー項目を追加", body="フォルダ・ファイル・URL・コマンドを登録できます。")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        name_e = Gtk.Entry(placeholder_text="表示名（例: Projects / GitHub）")
+        kind_dd = Gtk.DropDown.new_from_strings(["path（フォルダ）", "file（ファイル）", "url（Web）", "command（コマンド）"])
+        target_e = Gtk.Entry(placeholder_text="パス / URL / コマンド（例: ~/Projects）")
+        box.append(name_e)
+        box.append(kind_dd)
+        box.append(target_e)
+        dlg.set_extra_child(box)
+        dlg.add_response("cancel", "キャンセル")
+        dlg.add_response("add", "追加")
+        dlg.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_resp(_d, resp):
+            if resp == "add":
+                name = name_e.get_text().strip()
+                target = target_e.get_text().strip()
+                kinds = ["path", "file", "url", "command"]
+                subs = ["Folder", "File", "Web", "Command"]
+                ki = kind_dd.get_selected()
+                if name and target:
+                    items = []
+                    if LAUNCHER_ITEMS_PATH.exists():
+                        try:
+                            items = json.loads(LAUNCHER_ITEMS_PATH.read_text(encoding="utf-8"))
+                        except Exception:
+                            items = []
+                    items.append({"name": name, "subtitle": subs[ki], "kind": kinds[ki], "target": target})
+                    LAUNCHER_ITEMS_PATH.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    self.toast(f"「{name}」をランチャーに追加しました")
+                    self._refresh_personal()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    # ================ 8. APPS PAGE ================
+    def _build_apps_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        self.dl_group = Adw.PreferencesGroup(
+            title="ダウンロードからかんたん追加（~/Downloads）",
+            description=".AppImage や .deb をワンクリックで導入できます（ファイルマネージャからのダブルクリックにも対応）。",
+        )
+        dl_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pick_btn = Gtk.Button(label="ファイルを選択...", css_classes=["suggested-action"])
+        pick_btn.connect("clicked", lambda *_: subprocess.Popen([str(Path.home() / ".local/bin/shoji-app-install")], start_new_session=True))
+        ref_btn = Gtk.Button(label="再スキャン")
+        ref_btn.connect("clicked", lambda *_: self._refresh_downloads())
+        dl_actions.append(ref_btn)
+        dl_actions.append(pick_btn)
+        self.dl_group.set_header_suffix(dl_actions)
+        self._dl_rows: list[Gtk.Widget] = []
+        page.add(self.dl_group)
+
+        self.store_group = Adw.PreferencesGroup(
+            title="アプリを検索してインストール（Flathub）",
+            description="アプリ名で検索し、ワンクリックで導入できます。",
+        )
+        sbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_bottom=8)
+        self.store_entry = Gtk.SearchEntry(placeholder_text="例: OBS, VLC, Blender, Obsidian, Discord...", hexpand=True)
+        self.store_entry.connect("activate", lambda *_: self._search_flathub())
+        sbtn = Gtk.Button(label="検索", css_classes=["suggested-action"])
+        sbtn.connect("clicked", lambda *_: self._search_flathub())
+        sbox.append(self.store_entry)
+        sbox.append(sbtn)
+        self.store_group.add(sbox)
+        self._store_rows: list[Gtk.Widget] = []
+        page.add(self.store_group)
+
+        self.inst_group = Adw.PreferencesGroup(
+            title="インストール済みアプリ",
+            description="起動・ランチャーへのピン留め・アンインストールを管理します。",
+        )
+        self.inst_filter = Gtk.SearchEntry(placeholder_text="アプリ名で絞り込み...", margin_bottom=8)
+        self.inst_filter.connect("search-changed", lambda *_: self._render_installed_apps())
+        self.inst_group.add(self.inst_filter)
+        self._installed_apps: list[dict] = []
+        self._inst_rows: list[Gtk.Widget] = []
+        page.add(self.inst_group)
+        return page
+
+    def _clear_rows(self, group: Adw.PreferencesGroup, rows: list[Gtk.Widget]):
+        for r in rows:
+            group.remove(r)
+        rows.clear()
+
+    def _refresh_downloads(self):
+        self._clear_rows(self.dl_group, self._dl_rows)
+        found = []
+        if DOWNLOADS_DIR.is_dir():
+            found = [
+                p for p in sorted(DOWNLOADS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+                if p.is_file() and p.suffix.lower() in (".appimage", ".deb")
+            ]
+        if not found:
+            row = Adw.ActionRow(title="未追加の .AppImage / .deb はありません")
+            self.dl_group.add(row)
+            self._dl_rows.append(row)
+            return
+        for p in found[:12]:
+            kind = "Debian パッケージ (.deb)" if p.suffix.lower() == ".deb" else "AppImage"
+            row = Adw.ActionRow(title=p.name, subtitle=f"{kind} · {p.stat().st_size / (1024*1024):.1f} MB")
+            btn = Gtk.Button(label="追加 / インストール", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            btn.connect("clicked", lambda _b, path=p: self._run_file_installer(path))
+            row.add_suffix(btn)
+            self.dl_group.add(row)
+            self._dl_rows.append(row)
+
+    def _run_file_installer(self, path: Path):
+        subprocess.Popen([str(Path.home() / ".local/bin/shoji-app-install"), str(path)], start_new_session=True)
+
+    def _search_flathub(self):
+        q = self.store_entry.get_text().strip()
+        if not q:
+            return
+        self._clear_rows(self.store_group, self._store_rows)
+        loading = Adw.ActionRow(title=f"「{q}」を検索中...")
+        self.store_group.add(loading)
+        self._store_rows.append(loading)
+
+        def worker():
+            out = run_cmd(["flatpak", "search", "--columns=name,description,application", q], timeout=12.0)
+            results = []
+            for line in out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3 and parts[2].strip():
+                    results.append((parts[0].strip(), parts[1].strip(), parts[2].strip()))
+            GLib.idle_add(lambda: self._show_store_results(results[:10]))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_store_results(self, results):
+        self._clear_rows(self.store_group, self._store_rows)
+        if not results:
+            row = Adw.ActionRow(title="該当するアプリが見つかりませんでした")
+            self.store_group.add(row)
+            self._store_rows.append(row)
+            return False
+        for name, desc, app_id in results:
+            row = Adw.ActionRow(title=name, subtitle=f"{desc} ({app_id})")
+            btn = Gtk.Button(label="インストール", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            btn.connect("clicked", lambda b, aid=app_id, n=name: self._install_flatpak(b, aid, n))
+            row.add_suffix(btn)
+            self.store_group.add(row)
+            self._store_rows.append(row)
+        return False
+
+    def _install_flatpak(self, btn: Gtk.Button, app_id: str, name: str):
+        btn.set_sensitive(False)
+        btn.set_label("導入中...")
+        self.toast(f"「{name}」をインストール中...")
+
+        def worker():
+            res = subprocess.run(["flatpak", "install", "-y", "--user", "flathub", app_id], capture_output=True, text=True)
+            ok = res.returncode == 0
+            def done():
+                btn.set_label("完了" if ok else "失敗")
+                self.toast(f"「{name}」をインストールしました" if ok else "インストールに失敗しました")
+                if ok:
+                    self._refresh_installed_apps()
+                return False
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_pin(self, desktop_id: str):
+        data = load_bar_settings()
+        pinned = list(data.get("pinned", []))
+        if desktop_id in pinned:
+            pinned.remove(desktop_id)
+            self.toast("ピン留めを解除しました")
+        else:
+            pinned.append(desktop_id)
+            self.toast("ランチャーにピン留めしました")
+        data["pinned"] = pinned
+        save_bar_settings(data)
+        self._render_installed_apps()
+
+    def _refresh_installed_apps(self):
+        def work():
+            apps = []
+            seen = set()
+            dirs = [
+                USER_DESKTOP_DIR,
+                Path.home() / ".local/share/flatpak/exports/share/applications",
+                Path("/var/lib/flatpak/exports/share/applications"),
+                Path("/var/lib/snapd/desktop/applications"),
+                Path("/usr/share/applications"),
+            ]
+            for d in dirs:
+                if not d.is_dir():
+                    continue
+                for p in sorted(d.glob("*.desktop")):
+                    if p.name in seen:
+                        continue
+                    try:
+                        cp = configparser.ConfigParser(interpolation=None)
+                        cp.read(p, encoding="utf-8")
+                        if not cp.has_section("Desktop Entry"):
+                            continue
+                        sec = cp["Desktop Entry"]
+                        if sec.get("NoDisplay", "").lower() == "true" or sec.get("Hidden", "").lower() == "true":
+                            continue
+                        if sec.get("Type", "") != "Application" or not sec.get("Exec"):
+                            continue
+                        name = sec.get("Name[ja]") or sec.get("Name") or p.stem
+                        source = "System"
+                        appimage_path = sec.get("X-Shoji-AppImage", "")
+                        flatpak_id = sec.get("X-Flatpak", "")
+                        if appimage_path or p.name.startswith("appimage-"):
+                            source = "AppImage"
+                        elif flatpak_id or "flatpak" in str(d):
+                            source = "Flatpak"
+                            flatpak_id = flatpak_id or p.stem
+                        elif "snap" in str(d):
+                            source = "Snap"
+                        seen.add(p.name)
+                        apps.append({
+                            "id": p.name,
+                            "name": name,
+                            "source": source,
+                            "desktop_path": p,
+                            "appimage_path": appimage_path,
+                            "flatpak_id": flatpak_id,
+                        })
+                    except Exception:
+                        continue
+            apps.sort(key=lambda a: (0 if a["source"] in ("AppImage", "Flatpak") else 1, a["name"].lower()))
+            return apps
+
+        def apply(res):
+            if isinstance(res, Exception):
+                return
+            self._installed_apps = res
+            self._render_installed_apps()
+
+        self._bg("installed_apps", work, apply)
+
+    def _render_installed_apps(self):
+        self._clear_rows(self.inst_group, self._inst_rows)
+        q = self.inst_filter.get_text().strip().lower()
+        pinned = set(load_bar_settings().get("pinned", []))
+        shown = [a for a in self._installed_apps if not q or q in a["name"].lower() or q in a["id"].lower()][:45]
+        for app in shown:
+            row = Adw.ActionRow(title=app["name"], subtitle=f"{app['source']} · {app['id']}")
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            open_btn = Gtk.Button(label="開く")
+            open_btn.connect("clicked", lambda _b, did=app["id"]: subprocess.Popen(["gtk-launch", did], start_new_session=True))
+            box.append(open_btn)
+            pin_btn = Gtk.Button(label="ピン解除" if app["id"] in pinned else "ピン留め")
+            pin_btn.connect("clicked", lambda _b, did=app["id"]: self._toggle_pin(did))
+            box.append(pin_btn)
+            if app["source"] in ("AppImage", "Flatpak"):
+                del_btn = Gtk.Button(label="削除", css_classes=["destructive-action"])
+                del_btn.connect("clicked", lambda _b, a=app: self._uninstall_app(a))
+                box.append(del_btn)
+            row.add_suffix(box)
+            self.inst_group.add(row)
+            self._inst_rows.append(row)
+
+    def _uninstall_app(self, app: dict):
+        if app["source"] == "AppImage":
+            Path(app["desktop_path"]).unlink(missing_ok=True)
+            if app["appimage_path"]:
+                Path(app["appimage_path"]).unlink(missing_ok=True)
+            self.toast(f"「{app['name']}」を削除しました")
+            self._refresh_installed_apps()
+        elif app["source"] == "Flatpak" and app["flatpak_id"]:
+            self.toast(f"「{app['name']}」を削除中...")
+            def worker():
+                res = subprocess.run(["flatpak", "uninstall", "-y", app["flatpak_id"]], capture_output=True, text=True)
+                GLib.idle_add(lambda: (
+                    self.toast(f"「{app['name']}」を削除しました" if res.returncode == 0 else "削除失敗"),
+                    self._refresh_installed_apps(),
+                    False,
+                )[2])
+            threading.Thread(target=worker, daemon=True).start()
+
+    # ================ 9. INPUT PAGE ================
+    def _build_input_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        tp = Adw.PreferencesGroup(title="タッチパッド・ポインター（ShojiWM 設定）")
+        tp.add(Adw.ActionRow(title="タップでクリック / ナチュラルスクロール", subtitle="有効（2本指スクロール・入力中無効化 ON）"))
+        tp.add(Adw.ActionRow(title="ポインター加速プロファイル", subtitle="flat（加速オフ・論理座標空間）"))
+        page.add(tp)
+
+        kb = Adw.PreferencesGroup(title="キーボードと日本語入力（Fcitx5 / Mozc）")
+        kb.add(Adw.ActionRow(title="配列とキーリピート", subtitle="jp_kana94 · CapsLock → Ctrl · リピート 60/s (遅延 250ms)"))
+        ime_row = Adw.ActionRow(title="日本語入力（Fcitx5）の詳細設定", subtitle="変換キー・辞書・入力メソッドの設定を開きます")
+        ime_btn = Gtk.Button(label="Fcitx5 設定を開く", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+        ime_btn.connect("clicked", lambda *_: subprocess.Popen(["fcitx5-configtool"], start_new_session=True))
+        ime_row.add_suffix(ime_btn)
+        kb.add(ime_row)
+        page.add(kb)
+        return page
+
+    # ================ 10. STORAGE PAGE ================
+    def _build_storage_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        grp = Adw.PreferencesGroup(title="ディスク使用状況（/）")
+        self.storage_bar = Gtk.ProgressBar(show_text=True, css_classes=["storage-bar"], margin_top=6, margin_bottom=8)
+        grp.add(self.storage_bar)
+        self.storage_detail_row = Adw.ActionRow(title="ルートパーティション", subtitle="計算中...")
+        grp.add(self.storage_detail_row)
+        page.add(grp)
+
+        clean_grp = Adw.PreferencesGroup(title="ワンクリック・メンテナンス")
+        c_row = Adw.ActionRow(
+            title="不要キャッシュ・古いログを掃除",
+            subtitle="APT キャッシュ・journal ログ・一時ファイルを安全に整理します",
+        )
+        c_btn = Gtk.Button(label="今すぐ掃除", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+        c_btn.connect("clicked", lambda *_: self._run_cleanup())
+        c_row.add_suffix(c_btn)
+        clean_grp.add(c_row)
+        page.add(clean_grp)
+        return page
+
+    def _refresh_storage(self):
+        u = shutil.disk_usage("/")
+        frac = u.used / u.total if u.total else 0.0
+        self.storage_bar.set_fraction(frac)
+        self.storage_bar.set_text(f"{u.used/(1024**3):.1f} GB / {u.total/(1024**3):.1f} GB ({frac*100:.0f}%)")
+        self.storage_detail_row.set_subtitle(f"空き容量 {u.free/(1024**3):.1f} GB")
+
+    def _run_cleanup(self):
+        self.toast("キャッシュとログを整理中...")
+        def worker():
+            subprocess.run(["sudo", "-n", "/usr/local/sbin/weekly-cleanup.sh"], capture_output=True)
+            GLib.idle_add(lambda: (self.toast("ストレージの掃除が完了しました"), self._refresh_storage(), False)[2])
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ================ 11. STARTUP & SYSTEM PAGE ================
+    def _build_system_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        self.startup_grp = Adw.PreferencesGroup(
+            title="スタートアップアプリ（~/.config/autostart）",
+            description="ログイン時に自動起動するアプリをオン／オフできます。",
+        )
+        self._startup_rows: list[Gtk.Widget] = []
+        page.add(self.startup_grp)
+
+        spec = Adw.PreferencesGroup(title="デバイス仕様")
+        for k, v in [
+            ("機種", "Lenovo ThinkPad P14s Gen 5"),
+            ("CPU / GPU", "Intel Core Ultra 7 165H + NVIDIA RTX 500 Ada"),
+            ("ホスト名", platform.node()),
+            ("OS", "Ubuntu 24.04.5 LTS"),
+            ("カーネル", platform.release()),
+            ("デスクトップ", "ShojiWM (Wayland) + shoji-bar-4"),
+        ]:
+            spec.add(Adw.ActionRow(title=k, subtitle=v))
+        page.add(spec)
+
+        # Safe direct launchers for specialized GNOME panels not dependent on Mutter
+        adv = Adw.PreferencesGroup(
+            title="その他の詳細システム設定（GNOME 個別パネル）",
+            description="プリンター・ユーザー・時刻・アクセシビリティ・オンラインアカウント等の詳細項目を安全に個別起動します。",
+        )
+        for title, sub, panel_arg in [
+            ("プリンター", "プリンターの追加・印刷キュー管理", "printers"),
+            ("日時・地域・ユーザー", "タイムゾーン・言語・ユーザーパスワード", "system"),
+            ("オンラインアカウント", "Google / Nextcloud / Microsoft アカウント連携", "online-accounts"),
+            ("アクセシビリティ", "文字サイズ・高コントラスト・支援機能", "universal-access"),
+            ("プライバシーとセキュリティ", "履歴・位置情報・診断設定", "privacy"),
+        ]:
+            r = Adw.ActionRow(title=title, subtitle=sub)
+            b = Gtk.Button(label="開く", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda _b, arg=panel_arg: subprocess.Popen(
+                ["env", "XDG_CURRENT_DESKTOP=GNOME", "gnome-control-center", arg],
+                start_new_session=True,
+            ))
+            r.add_suffix(b)
+            adv.add(r)
+        page.add(adv)
+        return page
+
+    def _refresh_startup(self):
+        self._clear_rows(self.startup_grp, self._startup_rows)
+        if not AUTOSTART_DIR.is_dir():
+            return
+        for p in sorted(AUTOSTART_DIR.glob("*.desktop")):
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(p, encoding="utf-8")
+                if not cp.has_section("Desktop Entry"):
+                    continue
+                sec = cp["Desktop Entry"]
+                name = sec.get("Name") or p.stem
+                enabled = sec.get("Hidden", "false").lower() != "true" and sec.get("X-GNOME-Autostart-enabled", "true").lower() != "false"
+                row = Adw.SwitchRow(title=name, subtitle=p.name, active=enabled)
+                row.connect("notify::active", lambda r, _, path=p: self._toggle_autostart(path, r.get_active()))
+                self.startup_grp.add(row)
+                self._startup_rows.append(row)
+            except Exception:
+                continue
+
+    def _toggle_autostart(self, path: Path, enabled: bool):
+        text = path.read_text(encoding="utf-8")
+        lines = [l for l in text.splitlines() if not l.startswith("Hidden=") and not l.startswith("X-GNOME-Autostart-enabled=")]
+        lines.append(f"Hidden={'false' if enabled else 'true'}")
+        lines.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.toast(f"{path.stem} の自動起動を{'有効' if enabled else '無効'}にしました")
+
+
+class ShojiSettingsApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.shoji.Settings")
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(APP_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = SettingsWindow(self)
+        win.present()
+
+
+def main():
+    if "--apply-saved" in sys.argv:
+        apply_saved_cli()
+        return
+    app = ShojiSettingsApp()
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()
